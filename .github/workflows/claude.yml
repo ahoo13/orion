@@ -1,0 +1,78 @@
+# Claude Code on GitHub Actions for ORION.
+#
+# Runs ONLY for a NEW comment / review / issue written by the repository owner (ahoo13) that
+# mentions @claude. Everyone else (collaborators, bots, other accounts) is ignored. The job
+# filter below is a cheap pre-check; claude-code-action then requires the exact "@claude"
+# mention as a whole word (so "@claudeX" or "email@claude.com" do not trigger).
+#
+# Authentication: the owner's Claude subscription via the CLAUDE_CODE_OAUTH_TOKEN secret
+# (created with `claude setup-token`). No Anthropic API key, no API billing.
+#
+# Guard rails: bounded timeout and turns, one run per issue/PR at a time, least-privilege
+# token, Claude works on its own claude/* branch and opens a PR. It must never push to main,
+# merge, or touch the real betting ledger (see the prompt below).
+name: Claude Code
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened]
+
+permissions: {}
+
+concurrency:
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  claude:
+    if: >-
+      github.repository == 'ahoo13/orion' &&
+      github.actor == 'ahoo13' &&
+      (
+        (github.event_name == 'issue_comment' &&
+          github.event.comment.user.login == 'ahoo13' &&
+          github.event.comment.author_association == 'OWNER' &&
+          contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review_comment' &&
+          github.event.comment.user.login == 'ahoo13' &&
+          github.event.comment.author_association == 'OWNER' &&
+          contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review' &&
+          github.event.review.user.login == 'ahoo13' &&
+          github.event.review.author_association == 'OWNER' &&
+          contains(github.event.review.body, '@claude')) ||
+        (github.event_name == 'issues' &&
+          github.event.issue.user.login == 'ahoo13' &&
+          github.event.issue.author_association == 'OWNER' &&
+          contains(format('{0} {1}', github.event.issue.title, github.event.issue.body), '@claude'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write        # push Claude's own feature branch
+      pull-requests: write   # open / comment on PRs
+      issues: write          # reply on the issue
+      id-token: write        # required by claude-code-action to obtain its GitHub App token
+      actions: read          # read CI results
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run Claude Code
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          trigger_phrase: "@claude"
+          claude_args: >-
+            --max-turns 60
+            --allowedTools "Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git checkout -b:*),Bash(git switch -c:*),Bash(git push origin claude/*),Bash(gh pr create:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(gh pr comment:*),Bash(gh issue comment:*),Bash(python -m pytest:*),Bash(python -m pip install -r requirements.txt),Bash(npm ci:*),Bash(npm run build:*),Bash(npm run test:*)"
+            --disallowedTools "Bash(git push origin main*),Bash(git push --force*),Bash(git push -f*),Bash(gh pr merge:*),Bash(gh api:*)"
+            --append-system-prompt "You are working on ORION (ahoo13/orion) for its owner. Follow the owner's instructions in the triggering comment and the binding constraints in Issue #5. NEVER push to main, force-push, merge any pull request, or enable auto-merge. Work on a new claude/* branch and open a pull request for review. NEVER read, modify or create the real betting ledger or any file under an ORION data directory; tests must use temporary data folders. No real bets, no bookmaker accounts, no paid APIs, no fabricated odds, no claims of guaranteed profit. Never print, commit or post secrets. If an instruction is outside ORION's scope or needs payment or credentials, stop and explain in a comment."
