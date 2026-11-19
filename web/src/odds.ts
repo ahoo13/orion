@@ -36,12 +36,15 @@ export function withMarket(q: Quote, market: Market | null): { quote: Quote; cle
 /**
  * Change WHICH side a quote is on (team, double-chance kind, or handicap line/sign). A price is
  * quoted for one exact side, so an existing price is cleared (and any OCR confirmation dropped)
- * when a previously chosen side changes.
+ * when a previously chosen side changes. An OCR/imported price is also cleared when its side is
+ * assigned for the FIRST time (it may have been read for the other team); a price the user typed
+ * before choosing the side is kept (same rule as withMarket).
  */
 export function withSide(q: Quote, patch: Pick<Quote, "team" | "dc_kind" | "line">): { quote: Quote; cleared: boolean } {
   const keys = Object.keys(patch) as ("team" | "dc_kind" | "line")[];
   const changed = keys.some((k) => (q[k] ?? "") !== (patch[k] ?? ""));
   const hadSide = keys.some((k) => (q[k] ?? "") !== "");
-  const clear = changed && hadSide && q.value.trim() !== "";
+  const fromOcr = q.source === "ocr" || q.source === "import";
+  const clear = changed && (hadSide || fromOcr) && q.value.trim() !== "";
   return { quote: { ...q, ...patch, ...(clear ? { value: "", source: "manual", confirmed: false } : {}) }, cleared: clear };
 }

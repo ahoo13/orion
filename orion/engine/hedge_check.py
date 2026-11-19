@@ -13,6 +13,12 @@ Orientation comes only from the two team names exactly as the JC ticket lists th
 exactly as quoted FOR THAT TEAM. Nothing is inferred from team names' meaning, favourite
 status, listing order on the Crown screen, or the words "home"/"away".
 If no quote satisfies the rule, the result is NO VALID HEDGE and no stake may be computed.
+
+Supported range: every handicap line (Crown quote and JC 让球 line) must lie within
++/-MAX_LINE goals. Lines outside it are rejected BEFORE any outcome enumeration, so the work
+is bounded (at most 2 * (MAX_LINE + 4) + 1 margins) whatever value is submitted. Within the
+range the comparison is exact: every integer margin up to |line| + 3 goals past each side's
+largest line is settled with the unchanged settlement rules.
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ from typing import Literal, Optional
 from .settlement import HALF_LOSS, HALF_WIN, LOSS, PUSH, WIN, Settlement, settle_handicap
 
 Pick = Literal["team1", "draw", "team2"]
+MAX_LINE = Decimal(10)  # goals; far beyond any real football handicap
 SIGNED_LINE = re.compile(r"^[+-]\d+(\.(0|00|25|5|50|75))?$|^0(\.0+)?$")
 
 
@@ -140,12 +147,25 @@ def _norm(s: str) -> str:
     return " ".join(s.split()).casefold()
 
 
+def _check_supported_range(sel: JcSelection, quote: CrownQuote, what: str) -> None:
+    """Reject out-of-range lines before enumerating outcomes (bounded work for any input)."""
+    if abs(sel.jc_line()) > MAX_LINE:
+        raise HedgeSpecError(f"JC handicap line {sel.line} is outside the supported range "
+                             f"(-{MAX_LINE} to +{MAX_LINE} goals)")
+    if quote.market == "handicap":
+        raw = (quote.line or "").strip()
+        if raw and SIGNED_LINE.match(raw) and abs(Decimal(raw)) > MAX_LINE:
+            raise HedgeSpecError(f"{what}: handicap line {raw} is outside the supported range "
+                                 f"(-{MAX_LINE} to +{MAX_LINE} goals)")
+
+
 def _bound(sel: JcSelection, quote: CrownQuote) -> int:
-    lines = [abs(sel.jc_line())]
-    try:
-        lines.append(int(abs(Decimal((quote.line or "0").strip() or "0"))) + 1)
-    except (InvalidOperation, ValueError):
-        pass
+    """Margin range to enumerate. Only pattern-valid, in-range lines are used, so the result is
+    at most MAX_LINE + 4 whatever text was submitted (malformed lines are rejected later)."""
+    lines = [min(abs(sel.jc_line()), int(MAX_LINE))]
+    raw = (quote.line or "").strip()
+    if raw and SIGNED_LINE.match(raw) and abs(Decimal(raw)) <= MAX_LINE:
+        lines.append(int(abs(Decimal(raw))) + 1)
     return max(lines) + 3
 
 
@@ -154,6 +174,7 @@ def check_hedge(match: Match, sel: JcSelection, quote: CrownQuote, mode: str = "
     """mode="against": the Crown bet must win exactly when the JC selection loses (hedge).
     mode="same": the Crown bet must win exactly when the JC selection wins (e.g. the leg-1
     part of a Crown parlay)."""
+    _check_supported_range(sel, quote, what)
     bound = _bound(sel, quote)
     margins = range(-bound, bound + 1)
     jc_wins, must_win, hedge_wins, failures = [], [], [], []

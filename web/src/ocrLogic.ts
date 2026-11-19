@@ -4,7 +4,11 @@ export type Target = "jc1" | "jc2" | "q1" | "q2" | "u1" | "q1line" | "q2line";
 export type MarketName = "double_chance" | "moneyline" | "handicap" | null | undefined;
 export interface Candidate { kind: "odds" | "handicap" | "total"; supported: boolean }
 export interface Row { target: Target | ""; value: string; format: "hk" | "decimal" | ""; checked: boolean }
-export interface Markets { q1: MarketName; q2: MarketName; u1: MarketName }
+export interface Markets {
+  q1: MarketName; q2: MarketName; u1: MarketName;
+  // whether the Crown side (team / double-chance kind) is already chosen for each field
+  sided?: { q1: boolean; q2: boolean; u1: boolean };
+}
 
 const CROWN_PRICE: Target[] = ["q1", "q2", "u1"];
 const FIELD: Record<string, string> = { q1: "Against leg 1", q2: "Against leg 2", u1: "Leg 1 WIN at Crown" };
@@ -21,6 +25,8 @@ export function rowBlocker(c: Candidate, r: Row, m: Markets): string | null {
   }
   if (CROWN_PRICE.includes(r.target)) {
     if (!m[r.target as "q1" | "q2" | "u1"]) return `first select the market type for "${FIELD[r.target]}"`;
+    // an OCR price is confirmed for one exact side: the side must be chosen before applying it
+    if (m.sided && !m.sided[r.target as "q1" | "q2" | "u1"]) return `first choose which team the "${FIELD[r.target]}" Crown bet is on`;
     if (!r.format) return "choose HK or decimal";
   }
   if (!/^\d+(\.\d+)?$/.test(r.value.trim())) return "not a price";

@@ -260,5 +260,123 @@ class ApiGate(unittest.TestCase):
         self.assertIn("draw", r["hedge_wins_on"])
 
 
+# ------------------------------------------------------------------ Codex finding 1 on 2897142: bounded work
+EXTREME = ("+1000000000.5", "-1000000000.5", "+200000.5", "-200000.5", "+10.5", "-10.25")
+
+
+class BoundedComplexity(unittest.TestCase):
+    def assert_fast_rejection(self, fn):
+        import time
+        t = time.perf_counter()
+        with self.assertRaises(HedgeSpecError) as cm:
+            fn()
+        self.assertLess(time.perf_counter() - t, 0.5)
+        return str(cm.exception)
+
+    def test_extreme_crown_lines_rejected_before_enumeration(self):
+        for line in EXTREME:
+            for team in (SEA, RSL):
+                with self.subTest(line=line, team=team):
+                    msg = self.assert_fast_rejection(lambda: check_hedge(MATCH, JcSelection("team1"), hc(team, line)))
+                    self.assertIn("outside the supported range", msg)
+
+    def test_extreme_jc_lines_rejected(self):
+        for jl in ("+1000000", "-1000000", "+11", "-11"):
+            with self.subTest(jc_line=jl):
+                msg = self.assert_fast_rejection(
+                    lambda: check_hedge(MATCH, JcSelection("team1", "handicap", jl), hc(RSL, "+1.5")))
+                self.assertIn("outside the supported range", msg)
+
+    def test_malformed_huge_numbers_rejected_fast(self):
+        for line in ("1e999999999", "+1e9", "999999999999999999999.5"):
+            with self.subTest(line=line):
+                self.assert_fast_rejection(lambda: check_hedge(MATCH, JcSelection("team1"), hc(RSL, line)))
+
+    def test_enumeration_is_bounded_and_exact_inside_range(self):
+        from orion.engine import hedge_check as H
+        limit = 2 * (int(H.MAX_LINE) + 4) + 1
+        for line in ("+0.5", "+9.5", "-9.75", "+10", "-10"):
+            with self.subTest(line=line):
+                r = check_hedge(MATCH, JcSelection("team1"), hc(RSL, line))
+                outcomes = set(r.jc_wins_on) | set(r.hedge_must_win_on)  # disjoint, together = every margin
+                self.assertLessEqual(len(outcomes), limit)
+                self.assertIn(DRAW, outcomes)
+        self.assertTrue(check_hedge(MATCH, JcSelection("team1"), hc(RSL, "+0.5")).valid)       # unchanged
+        self.assertFalse(check_hedge(MATCH, JcSelection("team1"), hc(RSL, "+9.5")).valid)      # overlaps Seattle wins
+        self.assertTrue(check_hedge(MATCH, JcSelection("team1", "handicap", "-9"), hc(RSL, "+9.5")).valid)
+
+
+# ------------------------------------------------------------------ no invalid hedge reaches stake calculation or the ledger
+class GateMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls._env = mock.patch.dict(os.environ, {"ORION_HOME": cls.tmp})
+        cls._env.start()
+        from orion.api.main import app
+        cls.c = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._env.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    QUOTES = ([("handicap", team, line, None) for team in (SEA, RSL)
+               for line in ("+0.5", "-0.5", "+0.25", "-0.25", "0", "+1", "-1", "+0.75", "+1.5", "-1.5", "0.5",
+                            "+1000000000.5")]
+              + [("moneyline", team, None, None) for team in (SEA, RSL, "Seattle")]
+              + [("double_chance", team, None, "team_or_draw") for team in (SEA, RSL)]
+              + [("double_chance", None, None, "either_team"), ("double_chance", None, None, None)])
+    PICKS = [("team1", "1x2", None), ("draw", "1x2", None), ("team2", "1x2", None), ("team1", "handicap", "-1")]
+
+    def test_every_invalid_combination_is_stopped_before_optimiser_and_ledger(self):
+        from orion.api import ledger, service
+        stats = {"valid": 0, "blocked": 0}
+        for pick, jm, jl in self.PICKS:
+            leg = dict(LEGS[0], jc_pick=pick, jc_market=jm, jc_line=jl)
+            for market, team, line, dck in self.QUOTES:
+                q = {"value": "0.95", "format": "hk", "market": market, "team": team, "line": line, "dc_kind": dck}
+                try:
+                    valid = check_hedge(MATCH, JcSelection(pick, jm, jl), CrownQuote(market, team, line, dck)).valid
+                except HedgeSpecError:
+                    valid = False
+                with self.subTest(pick=pick, jc_line=jl, quote=q):
+                    if valid:
+                        stats["valid"] += 1
+                        continue  # valid hedges are exercised end-to-end in ApiGate / existing suites
+                    stats["blocked"] += 1
+                    with mock.patch.object(service, "_optimize", side_effect=AssertionError("stake calculation reached")):
+                        r = self.c.post("/api/plan", json=body(q, legs=[leg, LEGS[1]]))
+                    self.assertEqual(r.status_code, 422, r.text)
+                    # rejected either by the outcome-set gate or, earlier, by the existing
+                    # "half-ball lines only" market check - both before any stake is computed
+                    self.assertRegex(r.json()["detail"], "NO VALID HEDGE|is not supported")
+                    settle = {"date": "2026-11-19", "legs": [leg, LEGS[1]], "jc_stake": "1000", "leg1_result": "L",
+                              "leg2_result": "unsettled", "confirm_actual": True,
+                              "crown_bets": [{"kind": "against_leg1", "stake": "854", "odds": q}]}
+                    with mock.patch.object(ledger, "add_settled", side_effect=AssertionError("ledger write reached")):
+                        r = self.c.post("/api/ledger/settle", json=settle)
+                    self.assertEqual(r.status_code, 422, r.text)
+                    self.assertRegex(r.json()["detail"], "NO VALID HEDGE|is not supported")
+        self.assertGreater(stats["blocked"], 80)
+        self.assertGreater(stats["valid"], 5)
+        self.assertEqual(self.c.get("/api/ledger").json(), [])
+
+    def test_extreme_lines_via_check_endpoint_are_controlled(self):
+        import time
+        for line in ("+1000000000.5", "-1000000000.5"):
+            with self.subTest(line=line):
+                t = time.perf_counter()
+                r = self.c.post("/api/hedge/check", json={"leg": LEGS[0], "quote": {
+                    "value": "0.95", "format": "hk", "market": "handicap", "team": RSL, "line": line}})
+                self.assertLess(time.perf_counter() - t, 2)
+                self.assertEqual(r.status_code, 422)
+                self.assertIn("outside the supported range", r.json()["detail"])
+        r = self.c.post("/api/hedge/check", json={"leg": dict(LEGS[0], jc_market="handicap", jc_line="-1000000"),
+                                                  "quote": {"value": "0.95", "format": "hk", "market": "handicap",
+                                                            "team": RSL, "line": "+1.5"}})
+        self.assertEqual(r.status_code, 422)
+
+
 if __name__ == "__main__":
     unittest.main()

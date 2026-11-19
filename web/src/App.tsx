@@ -31,6 +31,8 @@ const EXAMPLE = {
   q2: { value: "0.90", format: "hk", market: "double_chance", dc_kind: "team_or_draw", team: "Example D" } as OddsIn,
 };
 const EMPTY_ODDS: OddsIn = { value: "", format: "hk", market: null, line: null };
+// the exact Crown side is known (double chance kind, or the team for handicap / win-only)
+const hasSide = (q: OddsIn) => (q.market === "double_chance" ? !!q.dc_kind && (q.dc_kind === "either_team" || !!q.team) : !!q.team);
 const signClass = (v: string) => (v.startsWith("-") ? "neg" : v === "0.00" ? "" : "pos");
 
 // ---------------------------------------------------------------- inputs
@@ -616,7 +618,7 @@ export default function App() {
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
-          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market }} onApply={applyOcr} />
+          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market, sided: { q1: hasSide(q1), q2: hasSide(q2), u1: hasSide(u1) } }} onApply={applyOcr} />
           <section className="card">
             <div className="row-between">
               <h3>JC two-leg accumulator</h3>
