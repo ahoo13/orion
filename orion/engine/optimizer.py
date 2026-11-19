@@ -1,54 +1,135 @@
-"""Budget-constrained stake optimizer.
+"""Budget-constrained stake optimizer (exact).
 
-Objective order (strict):
-  1. maximise worst-case net profit (over every scenario),
-  2. prefer stakes ending in the book's preferred digit -- only among candidates
-     within ``ending_tolerance`` of the best worst case (default 0 = only exact ties),
-  3. maximise mean scenario profit,
+Objective order (strict, lexicographic, all on EXACT rational values):
+  1. maximise worst-case net profit over every scenario,
+  2. prefer stakes ending in the book's preferred digit -- only among solutions
+     within ``ending_tolerance`` of the best worst case (default 0 = exact ties only),
+  3. maximise the sum (equivalently the mean) of scenario profits,
   4. minimise capital.
 
-Step 1 is solved exactly on the continuous relaxation (``lp.maximin``); the
-result is then discretised to each book's stake increment by exhaustive search
-of a neighbourhood around the continuous optimum plus preferred-ending values.
+Every stake is restricted to its book's increment grid (``k * increment``) and every
+book budget is enforced. The integer problem is solved EXACTLY by branch-and-bound
+over the LP relaxation (``lp.lp_max``, Fraction arithmetic); the old "round the
+continuous optimum and search a neighbourhood" heuristic missed grid optima (see
+tests/test_optimizer_exact.py) and is no longer used for decisions.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
-from itertools import product
+from itertools import combinations
 from typing import Mapping, Optional, Sequence
 
 from .config import BookConfig
-from .lp import maximin
-from .money import ZERO, D, F, Number, ends_with, floor_to_increment
+from .lp import lp_max, maximin
+from .money import ZERO, D, F, Number, ends_with
 from .portfolio import Bet, Report, evaluate
+
+
+class BudgetError(ValueError):
+    """Fixed stakes / minimum stakes cannot fit inside a book budget."""
 
 
 @dataclass
 class OptimizeResult:
-    stakes: dict[str, Decimal]              # chosen (discrete) stakes for every bet
-    continuous: dict[str, Decimal]          # LP optimum before discretisation
+    stakes: dict[str, Decimal]              # chosen (grid) stakes for every bet
+    continuous: dict[str, Decimal]          # LP relaxation optimum (information only)
     continuous_min_profit: Decimal
     report: Report
-    strict_best_min_profit: Decimal         # best discrete worst case ignoring ending preference
+    strict_best_min_profit: Decimal         # best grid worst case ignoring ending preference
     notes: list[str] = field(default_factory=list)
 
 
-def _ending_candidates(x: Decimal, inc: Decimal, digit: int, lo: Decimal, hi: Optional[Decimal]) -> list[Decimal]:
-    out = []
-    base = floor_to_increment(x, inc)
-    # search downward and upward for the nearest values ending in ``digit``
-    for direction in (-1, 1):
-        v = base if direction == -1 else base + inc
-        for _ in range(int(Decimal(20) / inc) + 1):
-            if v < lo or (hi is not None and v > hi):
-                break
-            if ends_with(v, digit):
-                out.append(v)
-                break
-            v += inc * direction
-    return out
+@dataclass
+class _Lattice:
+    step: Fraction   # stake = step * k + offset, k integer
+    offset: Fraction
+    k_lo: int
+    k_hi: int
+
+
+def _floor(x: Fraction) -> int:
+    return math.floor(x)
+
+
+def _ceil(x: Fraction) -> int:
+    return math.ceil(x)
+
+
+def _bnb(base_rows, objective, n_int, lo, hi, floor_value=None, incumbent=None):
+    """Exact integer B&B. Unknowns: n_int integer vars (bounds lo/hi) then any
+    continuous vars. Returns (value, vertex) of the best solution with value
+    >= floor_value, or None."""
+    best_val = incumbent[0] if incumbent else None
+    best_v = incumbent[1] if incumbent else None
+    d = len(objective)
+    stack = [(list(lo), list(hi))]
+    while stack:
+        l, h = stack.pop()
+        if any(a > b for a, b in zip(l, h)):
+            continue
+        rows = list(base_rows)
+        for j in range(n_int):
+            e = [Fraction(0)] * d
+            e[j] = Fraction(1)
+            rows.append((tuple(e), Fraction(h[j])))
+            e2 = [Fraction(0)] * d
+            e2[j] = Fraction(-1)
+            rows.append((tuple(e2), Fraction(-l[j])))
+        r = lp_max(rows, objective)
+        if r is None:
+            continue
+        val, v = r
+        if floor_value is not None and val < floor_value:
+            continue
+        if best_v is not None and val <= best_val:
+            continue
+        j = next((i for i in range(n_int) if v[i].denominator != 1), None)
+        if j is None:
+            best_val, best_v = val, v
+            continue
+        f = _floor(v[j])
+        h1 = list(h)
+        h1[j] = f
+        l2 = list(l)
+        l2[j] = f + 1
+        # explore the side nearer the LP solution last (popped first)
+        if v[j] - f >= Fraction(1, 2):
+            stack.append((l, h1))
+            stack.append((l2, h))
+        else:
+            stack.append((l2, h))
+            stack.append((l, h1))
+    if best_v is None:
+        return None
+    return best_val, best_v
+
+
+def _lattice(cfg: BookConfig, b: Bet, cap: Optional[Decimal], digit: Optional[int]) -> Optional[_Lattice]:
+    inc = F(cfg.increment)
+    hi = b.max_stake
+    if cap is not None:
+        hi = cap if hi is None else min(hi, cap)
+    if hi is None:
+        raise BudgetError(f"bet {b.name!r} is unbounded: give its book a budget or the bet a max_stake")
+    hi_f, lo_f = F(hi), F(b.min_stake)
+    if digit is None:
+        step, offset = inc, Fraction(0)
+    else:
+        if inc.denominator != 1:
+            return None
+        step = Fraction(math.lcm(10, int(inc)))
+        offset = next((Fraction(v) for v in range(digit, int(step) + digit + 1, 10)
+                       if v % int(inc) == 0 and v > 0), None)
+        if offset is None:
+            return None
+    k_lo = max(0, _ceil((lo_f - offset) / step))
+    k_hi = _floor((hi_f - offset) / step)
+    if k_hi < k_lo:
+        return None
+    return _Lattice(step, offset, k_lo, k_hi)
 
 
 def optimize(
@@ -56,95 +137,133 @@ def optimize(
     scenarios: Sequence[str],
     books: Mapping[str, BookConfig],
     ending_tolerance: Number = 0,
-    neighbourhood: int = 3,
+    neighbourhood: int = 3,  # kept for API compatibility; no longer affects results
 ) -> OptimizeResult:
-    tol = D(ending_tolerance)
+    tol = F(D(ending_tolerance))
+    if tol < 0:
+        raise ValueError("ending_tolerance must be >= 0")
     var = [b for b in bets if b.stake is None]
     fixed = [b for b in bets if b.stake is not None]
+    n = len(var)
 
-    # constants per scenario from fixed bets, coefficients from variable bets
-    const = [
-        sum((F(b.stake) * F(b.net_per_unit(s, books[b.book])) for b in fixed), Fraction(0))
-        for s in scenarios
-    ]
+    const = [sum((F(b.stake) * F(b.net_per_unit(s, books[b.book])) for b in fixed), Fraction(0)) for s in scenarios]
     coef = [[F(b.net_per_unit(s, books[b.book])) for b in var] for s in scenarios]
 
-    groups = []
     caps: dict[str, Decimal] = {}
     for name, cfg in books.items():
-        idx = [j for j, b in enumerate(var) if b.book == name]
         if cfg.budget is None:
             continue
         used = sum((b.stake for b in fixed if b.book == name), ZERO)
-        cap = cfg.budget - used
-        if cap < 0:
-            raise ValueError(f"fixed {name} stakes {used} exceed budget {cfg.budget}")
-        caps[name] = cap
-        if idx:
-            groups.append((idx, F(cap)))
-    lower = [F(b.min_stake) for b in var]
-    upper = [F(b.max_stake) if b.max_stake is not None else None for b in var]
+        if used > cfg.budget:
+            raise BudgetError(f"fixed {name} stakes {used} exceed the {name} budget {cfg.budget}")
+        caps[name] = cfg.budget - used
+    for b in var:
+        if b.book in caps and b.min_stake > caps[b.book]:
+            raise BudgetError(f"minimum stake of {b.name!r} exceeds the remaining {b.book} budget")
 
-    lp = maximin(coef, const, groups, lower, upper)
+    # continuous relaxation (information + sanity)
+    groups_c = [([j for j, b in enumerate(var) if b.book == name], F(cap))
+                for name, cap in caps.items() if any(b.book == name for b in var)]
+    lp = maximin(coef, const, groups_c, [F(b.min_stake) for b in var],
+                 [F(b.max_stake) if b.max_stake is not None else None for b in var])
     cont = {b.name: D(x) for b, x in zip(var, lp.x)}
 
-    # ---- discretisation
-    cand_lists: list[list[Decimal]] = []
-    for b, x in zip(var, lp.x):
-        cfg = books[b.book]
-        inc = cfg.increment
-        xd = D(x)
-        base = floor_to_increment(xd, inc)
-        hi = b.max_stake
-        if cfg.budget is not None:
-            hi = caps[b.book] if hi is None else min(hi, caps[b.book])
-        vals = {base + i * inc for i in range(-neighbourhood, neighbourhood + 2)}
-        if cfg.preferred_ending is not None:
-            vals.update(_ending_candidates(xd, inc, cfg.preferred_ending, b.min_stake, hi))
-        vals = {v for v in vals if v >= b.min_stake and (hi is None or v <= hi)}
-        if not vals:
-            vals = {b.min_stake}
-        cand_lists.append(sorted(vals))
-
-    fixed_const = [D(c) for c in const]
-    dcoef = [[D(c) for c in row] for row in coef]
-    scored = []
-    for combo in product(*cand_lists) if var else [()]:
-        ok = True
+    def solve(lat: list[_Lattice], floor_value=None):
+        """Lexicographic exact solve on a lattice. Returns (z, k) or None."""
+        # profit_s = f'_s + sum c'_sj k_j
+        fp = [c0 + sum(c[j] * lat[j].offset for j in range(n)) for c0, c in zip(const, coef)]
+        cp = [[c[j] * lat[j].step for j in range(n)] for c in coef]
+        grows = []
         for name, cap in caps.items():
-            if sum((s for b, s in zip(var, combo) if b.book == name), ZERO) > cap:
-                ok = False
-                break
-        if not ok:
-            continue
-        profits = [fc + sum((c * s for c, s in zip(row, combo)), ZERO) for fc, row in zip(fixed_const, dcoef)]
-        endings = sum(
-            1
-            for b, s in zip(var, combo)
-            if books[b.book].preferred_ending is not None and s > 0 and ends_with(s, books[b.book].preferred_ending)
-        )
-        scored.append((min(profits), endings, sum(profits), -sum(combo, ZERO), combo))
-    if not scored:
-        raise ValueError("no discrete stake combination satisfies the budgets")
+            idx = [j for j, b in enumerate(var) if b.book == name]
+            if not idx:
+                continue
+            a = [Fraction(0)] * n
+            for j in idx:
+                a[j] = lat[j].step
+            grows.append((a, F(cap) - sum(lat[j].offset for j in idx)))
+        lo = [l.k_lo for l in lat]
+        hi = [l.k_hi for l in lat]
+        if n == 0:
+            return min(fp), []
+        # phase 1: max z
+        rows1 = [(tuple(-x for x in c) + (Fraction(1),), f) for c, f in zip(cp, fp)]
+        rows1 += [(tuple(a) + (Fraction(0),), cap) for a, cap in grows]
+        obj1 = [Fraction(0)] * n + [Fraction(1)]
+        # incumbent: zero hedge if it lies on the lattice (always true for base lattice)
+        inc = None
+        if all(l.k_lo == 0 and l.offset == 0 for l in lat):
+            zero = [Fraction(0)] * n
+            inc = (min(fp), zero + [min(fp)])
+            if floor_value is not None and inc[0] < floor_value:
+                inc = None
+        r1 = _bnb(rows1, obj1, n, lo, hi, floor_value=floor_value, incumbent=inc)
+        if r1 is None:
+            return None
+        z = r1[0]
+        # phase 2: max sum of profits subject to every profit >= z
+        rows2 = [(tuple(-x for x in c), f - z) for c, f in zip(cp, fp)]
+        rows2 += [(tuple(a), cap) for a, cap in grows]
+        obj2 = [sum(c[j] for c in cp) for j in range(n)]
+        r2 = _bnb(rows2, obj2, n, lo, hi)
+        s_star = r2[0]
+        # phase 3: min capital subject to the above
+        rows3 = rows2 + [(tuple(-x for x in obj2), -s_star)]
+        obj3 = [-l.step for l in lat]
+        r3 = _bnb(rows3, obj3, n, lo, hi)
+        return z, [int(k) for k in r3[1][:n]]
 
-    strict_best = max(s[0] for s in scored)
-    eligible = [s for s in scored if s[0] >= strict_best - tol]
-    chosen = max(eligible, key=lambda s: (s[1], s[0], s[2], s[3]))
-    stakes = {b.name: s for b, s in zip(var, chosen[4])}
+    base = []
+    for b in var:
+        lat = _lattice(books[b.book], b, caps.get(b.book), None)
+        if lat is None:
+            raise BudgetError(f"no valid stake for {b.name!r} on the {b.book} increment grid within budget")
+        base.append(lat)
+    best_base = solve(base)
+    z_star = best_base[0]
+    chosen_lat, chosen = base, best_base
+
+    pref = [j for j, b in enumerate(var) if books[b.book].preferred_ending is not None]
+    best_key = (0, z_star)
+    for size in range(len(pref), 0, -1):
+        for subset in combinations(pref, size):
+            lat = list(base)
+            ok = True
+            for j in subset:
+                l = _lattice(books[var[j].book], var[j], caps.get(var[j].book), books[var[j].book].preferred_ending)
+                if l is None:
+                    ok = False
+                    break
+                lat[j] = l
+            if not ok:
+                continue
+            r = solve(lat, floor_value=z_star - tol)
+            if r is None:
+                continue
+            key = (size, r[0])
+            if key > best_key:
+                best_key, chosen_lat, chosen = key, lat, r
+
+    stakes = {b.name: D(l.step * k + l.offset) for b, l, k in zip(var, chosen_lat, chosen[1])}
     stakes.update({b.name: b.stake for b in fixed})
 
     notes = []
-    if chosen[0] < strict_best:
-        notes.append(
-            f"Preferred stake ending accepted at a cost of {strict_best - chosen[0]} in worst-case profit "
-            f"(tolerance {tol})."
-        )
+    if chosen[0] < z_star:
+        notes.append(f"Preferred stake ending accepted at a cost of {D(z_star - chosen[0])} in worst-case profit "
+                     f"(tolerance {D(tol)}).")
     report = evaluate(bets, scenarios, books, stakes)
+    # self-check: the report (Decimal path) must agree exactly with the exact solver
+    if report.min_profit != D(chosen[0]):
+        raise RuntimeError(f"optimizer self-check failed: {report.min_profit} != {D(chosen[0])}")
     return OptimizeResult(
         stakes=stakes,
         continuous=cont,
         continuous_min_profit=D(lp.z),
         report=report,
-        strict_best_min_profit=strict_best,
+        strict_best_min_profit=D(z_star),
         notes=notes,
     )
+
+
+# exported for tests
+__all__ = ["optimize", "OptimizeResult", "BudgetError", "ends_with"]

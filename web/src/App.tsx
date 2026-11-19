@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   api, cents, fracToPct, fromCents, pctToFrac,
-  LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse, PlanView, Settings,
+  CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
+  PlanView, SettleRequest, SettleResult, Settings,
 } from "./api";
+import { fingerprint, isFresh } from "./stale";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -21,11 +23,14 @@ const EXAMPLE = {
     { match: "Example A v B", selection: "A win", jc_odds: "1.80" },
     { match: "Example C v D", selection: "C win", jc_odds: "1.90" },
   ],
-  stake: "1000", q1: "0.95", q2: "0.90", u1: "0.90",
+  stake: "1000",
+  q1: { value: "0.95", format: "hk", market: "double_chance" } as OddsIn,
+  q2: { value: "0.90", format: "hk", market: "double_chance" } as OddsIn,
 };
+const EMPTY_ODDS: OddsIn = { value: "", format: "hk", market: null, line: null };
 const signClass = (v: string) => (v.startsWith("-") ? "neg" : v === "0.00" ? "" : "pos");
 
-// ---------------------------------------------------------------- small inputs
+// ---------------------------------------------------------------- inputs
 function Field(p: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; mode?: "decimal" | "text"; hint?: string }) {
   return (
     <label className="field">
@@ -37,14 +42,26 @@ function Field(p: { label: string; value: string; onChange: (v: string) => void;
   );
 }
 
-function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string }) {
+function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string; marketOptions?: CrownMarket[] }) {
+  const markets = p.marketOptions ?? ["double_chance", "moneyline", "handicap"];
+  const o = p.odds;
   return (
     <label className="field">
       <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}</span>
+      <select value={o.market ?? ""} onChange={(e) => p.onChange({ ...o, market: (e.target.value || null) as CrownMarket | null, line: e.target.value === "handicap" ? o.line ?? "" : null })}>
+        <option value="">— Crown market type —</option>
+        {markets.includes("double_chance") && <option value="double_chance">Double chance (e.g. X2)</option>}
+        {markets.includes("moneyline") && <option value="moneyline">Two-way moneyline (no draw)</option>}
+        {markets.includes("handicap") && <option value="handicap">Handicap, half-ball line only (±0.5, ±1.5…)</option>}
+      </select>
       <div className="odds-row">
-        <input value={p.odds.value} inputMode="decimal" placeholder={p.odds.format === "hk" ? "e.g. 0.95" : "e.g. 1.95"}
-          onChange={(e) => p.onChange({ ...p.odds, value: e.target.value })} />
-        <select value={p.odds.format} onChange={(e) => p.onChange({ ...p.odds, format: e.target.value as OddsFormat })}>
+        {o.market === "handicap" && (
+          <input className="line" value={o.line ?? ""} placeholder="line +0.5" inputMode="decimal"
+            onChange={(e) => p.onChange({ ...o, line: e.target.value })} />
+        )}
+        <input value={o.value} inputMode="decimal" placeholder={o.format === "hk" ? "odds e.g. 0.95" : "odds e.g. 1.95"}
+          onChange={(e) => p.onChange({ ...o, value: e.target.value })} />
+        <select value={o.format} onChange={(e) => p.onChange({ ...o, format: e.target.value as OddsFormat })}>
           <option value="hk">HK</option>
           <option value="decimal">Decimal</option>
         </select>
@@ -58,14 +75,11 @@ function Stat(p: { label: string; value: string; cls?: string }) {
   return <div className="stat"><span>{p.label}</span><b className={p.cls}>{p.value}</b></div>;
 }
 
-// ---------------------------------------------------------------- plan views
+// ---------------------------------------------------------------- plan views (SIMULATION)
 function OutcomeCard({ o }: { o: OutcomeView }) {
   return (
     <div className={`outcome ${o.net.startsWith("-") ? "loss" : "win"}`}>
-      <div className="outcome-head">
-        <span className="okey">{o.key}</span>
-        <span>{o.label}</span>
-      </div>
+      <div className="outcome-head"><span className="okey">{o.key}</span><span>{o.label}</span></div>
       <div className="net"><span>Net P/L</span><b className={signClass(o.net)}>¥{o.net}</b><small>ROI {o.roi_pct}%</small></div>
       <table className="mini">
         <tbody>
@@ -77,6 +91,7 @@ function OutcomeCard({ o }: { o: OutcomeView }) {
               <td>pay {c.payout}<br /><small>rebate {c.rebate}</small></td>
             </tr>
           ))}
+          <tr><td>Crown stake / rebate</td><td>{o.crown_stake_total} / {o.crown_rebate_total}</td></tr>
           <tr className="sep"><td>Gross turnover</td><td>{o.turnover}</td></tr>
           <tr><td>Net cash cost</td><td>{o.net_cash_cost}</td></tr>
           <tr><td>Total payouts</td><td>{o.payouts}</td></tr>
@@ -87,9 +102,7 @@ function OutcomeCard({ o }: { o: OutcomeView }) {
   );
 }
 
-function PlanPanel({ plan, onSave }: { plan: PlanView; onSave: (o: OutcomeView, plan: PlanView) => void }) {
-  const [saveKey, setSaveKey] = useState(plan.outcomes[0]?.key ?? "");
-  useEffect(() => setSaveKey(plan.outcomes[0]?.key ?? ""), [plan]);
+function PlanPanel({ plan }: { plan: PlanView }) {
   const s = plan.summary;
   return (
     <div className="plan">
@@ -120,14 +133,6 @@ function PlanPanel({ plan, onSave }: { plan: PlanView; onSave: (o: OutcomeView, 
       <h4>Outcomes</h4>
       <div className="outcomes">{plan.outcomes.map((o) => <OutcomeCard key={o.key} o={o} />)}</div>
       {[...plan.warnings, ...plan.notes].map((w) => <div key={w} className="warn">⚠ {w}</div>)}
-      <div className="save-row">
-        <select value={saveKey} onChange={(e) => setSaveKey(e.target.value)}>
-          {plan.outcomes.map((o) => <option key={o.key} value={o.key}>{o.key} {o.label}</option>)}
-        </select>
-        <button className="secondary" onClick={() => { const o = plan.outcomes.find((x) => x.key === saveKey); if (o) onSave(o, plan); }}>
-          Save actual result to ledger
-        </button>
-      </div>
     </div>
   );
 }
@@ -139,7 +144,8 @@ function SettingsPanel({ st, set }: { st: Settings; set: (s: Settings) => void }
   const upd = (patch: Partial<Settings>) => set({ ...st, ...patch });
   const pct = (v: string, which: "jc_rebate" | "crown_rebate") => {
     which === "jc_rebate" ? setJcPct(v) : setCrPct(v);
-    try { upd({ [which]: { ...st[which], rate: pctToFrac(v) } } as Partial<Settings>); } catch { /* keep last valid */ }
+    try { upd({ [which]: { ...st[which], rate: pctToFrac(v) } } as Partial<Settings>); }
+    catch { upd({ [which]: { ...st[which], rate: v } } as Partial<Settings>); } // server rejects invalid
   };
   return (
     <div className="grid">
@@ -176,30 +182,39 @@ function SettingsPanel({ st, set }: { st: Settings; set: (s: Settings) => void }
         <Field label="Budget ¥" value={st.crown_budget} onChange={(v) => upd({ crown_budget: v })} />
         <Field label="Stake increment ¥" value={st.crown_increment} onChange={(v) => upd({ crown_increment: v })} />
         <label className="check"><input type="checkbox" checked={st.prefer_crown_ending_3} onChange={(e) => upd({ prefer_crown_ending_3: e.target.checked })} /> Prefer stakes ending in 3 (only when it costs no profit)</label>
+        <label className="check"><input type="checkbox" checked={st.crown_parlay_rules_confirmed} onChange={(e) => upd({ crown_parlay_rules_confirmed: e.target.checked })} /> Crown parlay rebate/settlement rules confirmed (enables parlay hedge)</label>
       </fieldset>
     </div>
   );
 }
 
-// ---------------------------------------------------------------- staged follow-up
-function Restage({ req, staged, onSave }: { req: PlanRequest; staged: PlanView; onSave: (o: OutcomeView, p: PlanView) => void }) {
+// ---------------------------------------------------------------- staged follow-up (SIMULATION at actual odds)
+export interface ActualH2 { stake: string; odds: OddsIn }
+
+function Restage({ req, staged, onActual }: { req: PlanRequest; staged: PlanView; onActual: (a: ActualH2 | null) => void }) {
   const h1 = staged.bets.find((b) => b.name.includes("H1"))?.stake ?? "0";
   const [h1Stake, setH1] = useState(h1);
   const [result, setResult] = useState<"W" | "L">("W");
-  const [actual, setActual] = useState<OddsIn>({ value: "", format: req.crown_against_leg2.format });
-  const [out, setOut] = useState<PlanView | null>(null);
+  const [actual, setActual] = useState<OddsIn>({ ...EMPTY_ODDS, format: req.crown_against_leg2.format, market: req.crown_against_leg2.market });
+  const [out, setOut] = useState<{ fp: string; plan: PlanView } | null>(null);
   const [err, setErr] = useState("");
-  useEffect(() => { setH1(h1); setOut(null); }, [staged]);
+  const inputs = { req, h1Stake, result, actual: result === "W" ? actual : null };
+  const fresh = out !== null && isFresh(out.fp, inputs);
+  useEffect(() => { setH1(h1); }, [staged]);
+  useEffect(() => { if (!fresh) onActual(null); }, [fresh]);
   const run = async () => {
-    setErr(""); setOut(null);
+    setErr(""); setOut(null); onActual(null);
     try {
-      setOut(await api.restage({ ...req, h1_stake: h1Stake, leg1_result: result, actual_crown_against_leg2: result === "W" ? actual : null }));
+      const plan = await api.restage({ ...req, h1_stake: h1Stake, leg1_result: result, actual_crown_against_leg2: result === "W" ? actual : null });
+      setOut({ fp: fingerprint(inputs), plan });
+      const h2 = plan.bets.find((b) => b.name.includes("H2"));
+      onActual(result === "W" && h2 ? { stake: h2.stake, odds: actual } : null);
     } catch (e) { setErr((e as Error).message); }
   };
   return (
     <section className="card">
       <h3>After leg 1 settles</h3>
-      <p className="hint">The staged plan above sizes hedge 2 on <em className="tag projected">projected</em> odds. Once leg 1 is settled, enter what actually happened and the <em className="tag actual">actual</em> current Crown odds — projected odds are never reused.</p>
+      <p className="hint">The staged plan sizes hedge 2 on <em className="tag projected">projected</em> odds. Once leg 1 is settled, enter what happened and the <em className="tag actual">actual</em> Crown odds available now — projected odds are never reused.</p>
       <div className="grid three">
         <label className="field"><span>Leg 1 result</span>
           <select value={result} onChange={(e) => setResult(e.target.value as "W" | "L")}>
@@ -210,7 +225,123 @@ function Restage({ req, staged, onSave }: { req: PlanRequest; staged: PlanView; 
       </div>
       <button onClick={run}>Recalculate</button>
       {err && <div className="error">{err}</div>}
-      {out && (<><h3>{out.name}</h3>{out.actual_odds_used && <p className="hint">Hedge 2 uses actual decimal odds {out.actual_odds_used}.</p>}<PlanPanel plan={out} onSave={onSave} /></>)}
+      {out && !fresh && <div className="warn">⚠ Inputs changed — this recalculation is out of date. Press Recalculate.</div>}
+      {out && fresh && (<><h3>{out.plan.name}</h3>{out.plan.actual_odds_used && <p className="hint">Hedge 2 uses actual decimal odds {out.plan.actual_odds_used}.</p>}<PlanPanel plan={out.plan} /></>)}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- ACTUAL settlement recording
+const KIND_LABEL: Record<CrownBetKind, string> = {
+  against_leg1: "Single against leg 1", against_leg2: "Single against leg 2", parlay: "Parlay: leg 1 win + against leg 2",
+};
+
+function prefillBets(plan: PlanView, req: PlanRequest, actualH2: ActualH2 | null): CrownBetIn[] {
+  const out: CrownBetIn[] = [];
+  for (const b of plan.bets) {
+    if (b.book !== "CROWN" || b.stake === "0.00") continue;
+    if (b.name.includes("H1")) out.push({ kind: "against_leg1", stake: b.stake, odds: { ...req.crown_against_leg1 }, placed_after_leg1: false });
+    else if (b.name.includes("H3")) out.push({ kind: "parlay", stake: b.stake, odds: { ...req.crown_against_leg2 }, parlay_leg1_win_odds: req.crown_leg1_win ? { ...req.crown_leg1_win } : { ...EMPTY_ODDS }, placed_after_leg1: false });
+    else if (b.conditional) {
+      // staged H2: NEVER prefill projected odds. Use the fresh actual-odds recalculation, else blank.
+      out.push(actualH2
+        ? { kind: "against_leg2", stake: actualH2.stake, odds: { ...actualH2.odds }, placed_after_leg1: true }
+        : { kind: "against_leg2", stake: "", odds: { ...EMPTY_ODDS, market: req.crown_against_leg2.market, format: req.crown_against_leg2.format }, placed_after_leg1: true });
+    } else out.push({ kind: "against_leg2", stake: b.stake, odds: { ...req.crown_against_leg2 }, placed_after_leg1: false });
+  }
+  return out;
+}
+
+function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; plans: PlanResponse["plans"]; actualH2: ActualH2 | null; onSaved: () => void }) {
+  const [source, setSource] = useState<PlanKey>("staged");
+  const [bets, setBets] = useState<CrownBetIn[]>(() => prefillBets(plans.staged, req, actualH2));
+  const [r1, setR1] = useState<"" | "W" | "L">("");
+  const [r2, setR2] = useState<"" | "W" | "L">("");
+  const [date, setDate] = useState(today());
+  const [desc, setDesc] = useState(`${req.legs.map((l) => l.match || "?").join(" + ")}`);
+  const [confirm, setConfirm] = useState(false);
+  const [preview, setPreview] = useState<{ fp: string; res: SettleResult } | null>(null);
+  const [err, setErr] = useState("");
+  const [saved, setSaved] = useState("");
+
+  const body = (confirmed: boolean): SettleRequest => ({
+    date, description: desc, note: "", legs: req.legs, jc_stake: req.jc_stake, crown_bets: bets,
+    leg1_result: r1 as "W" | "L", leg2_result: r2 as "W" | "L", confirm_actual: confirmed, settings: req.settings,
+  });
+  const formFp = fingerprint(body(false));
+  const fresh = preview !== null && preview.fp === formFp;
+  useEffect(() => { setConfirm(false); setSaved(""); }, [formFp]); // any edit revokes confirmation
+
+  const load = (k: PlanKey) => { setSource(k); setBets(prefillBets(plans[k], req, actualH2)); setPreview(null); };
+  const setBet = (i: number, patch: Partial<CrownBetIn>) => setBets(bets.map((b, j) => (j === i ? { ...b, ...patch } : b)));
+
+  const doPreview = async () => {
+    setErr(""); setPreview(null);
+    if (!r1 || !r2) { setErr("Select the final result of both legs."); return; }
+    try { setPreview({ fp: formFp, res: await api.settlePreview(body(false)) }); }
+    catch (e) { setErr((e as Error).message); }
+  };
+  const save = async () => {
+    setErr("");
+    try { await api.settle(body(true)); setSaved("Recorded as an ACTUAL settled transaction."); setPreview(null); onSaved(); }
+    catch (e) { setErr((e as Error).message); }
+  };
+
+  return (
+    <section className="card actual">
+      <h3>Record actual settled transaction</h3>
+      <p className="hint">Plans above are <b>simulations</b>. The ledger only accepts bets you <b>actually placed</b>, at the odds you <b>actually got</b>, with <b>final</b> results. Figures are recomputed on the server.</p>
+      <div className="row-wrap">
+        <span className="muted">Prefill bets from:</span>
+        {PLAN_TABS.map((t) => <button key={t.key} className={`chip ${source === t.key ? "active" : ""}`} onClick={() => load(t.key)}>{t.label}</button>)}
+      </div>
+      <p className="hint">JC ticket: ¥{req.jc_stake} @ {req.legs[0].jc_odds} × {req.legs[1].jc_odds}</p>
+      {bets.map((b, i) => (
+        <fieldset key={i} className="betrow">
+          <legend>Crown bet {i + 1}</legend>
+          <div className="grid three">
+            <label className="field"><span>Bet</span>
+              <select value={b.kind} onChange={(e) => setBet(i, { kind: e.target.value as CrownBetKind, parlay_leg1_win_odds: e.target.value === "parlay" ? b.parlay_leg1_win_odds ?? { ...EMPTY_ODDS } : null })}>
+                {(Object.keys(KIND_LABEL) as CrownBetKind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+              </select></label>
+            <Field label="Stake actually placed ¥" value={b.stake} onChange={(v) => setBet(i, { stake: v })} />
+            <OddsField label={b.kind === "parlay" ? "Actual odds against leg 2" : "Actual odds obtained"} tag="actual" odds={b.odds} onChange={(o) => setBet(i, { odds: o })} />
+            {b.kind === "parlay" && <OddsField label="Actual leg 1 WIN odds" tag="actual" odds={b.parlay_leg1_win_odds ?? EMPTY_ODDS} onChange={(o) => setBet(i, { parlay_leg1_win_odds: o })} />}
+          </div>
+          <div className="row-wrap">
+            <label className="check"><input type="checkbox" checked={b.placed_after_leg1} onChange={(e) => setBet(i, { placed_after_leg1: e.target.checked })} /> Placed after leg 1 settled</label>
+            <button className="link" onClick={() => setBets(bets.filter((_, j) => j !== i))}>Remove</button>
+          </div>
+        </fieldset>
+      ))}
+      <button className="link" onClick={() => setBets([...bets, { kind: "against_leg1", stake: "", odds: { ...EMPTY_ODDS }, placed_after_leg1: false }])}>+ Add Crown bet</button>
+      <div className="grid three" style={{ marginTop: 12 }}>
+        <label className="field"><span>Leg 1 FINAL result</span>
+          <select value={r1} onChange={(e) => setR1(e.target.value as "" | "W" | "L")}><option value="">— select —</option><option value="W">JC leg 1 won</option><option value="L">JC leg 1 lost</option></select></label>
+        <label className="field"><span>Leg 2 FINAL result</span>
+          <select value={r2} onChange={(e) => setR2(e.target.value as "" | "W" | "L")}><option value="">— select —</option><option value="W">JC leg 2 won</option><option value="L">JC leg 2 lost</option></select></label>
+        <Field label="Date" mode="text" value={date} onChange={setDate} />
+      </div>
+      <Field label="Description" mode="text" value={desc} onChange={setDesc} />
+      <button onClick={doPreview}>Calculate actual result</button>
+      {err && <div className="error">{err}</div>}
+      {preview && !fresh && <div className="warn">⚠ Inputs changed — calculate the actual result again before recording.</div>}
+      {preview && fresh && (
+        <div className="preview">
+          <div className="stats">
+            <Stat label="Outcome" value={preview.res.scenario} />
+            <Stat label="JC payout / rebate" value={`${preview.res.jc_payout} / ${preview.res.jc_rebate}`} />
+            <Stat label="Crown stake / payout" value={`${preview.res.crown_total_stake} / ${preview.res.crown_payout}`} />
+            <Stat label="Crown rebate" value={preview.res.crown_rebate} />
+            <Stat label="Final P/L" value={`¥${preview.res.final_pnl}`} cls={signClass(preview.res.final_pnl)} />
+          </div>
+          {preview.res.details.warnings.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
+          <label className="check confirm"><input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
+            I confirm these bets were actually placed at these stakes and odds, and both results are final.</label>
+          <button className="primary" disabled={!confirm} onClick={save}>Record actual transaction</button>
+        </div>
+      )}
+      {saved && <div className="okmsg">✓ {saved}</div>}
     </section>
   );
 }
@@ -224,15 +355,16 @@ function Ledger({ rows, reload }: { rows: LedgerRow[]; reload: () => void }) {
         <h3>Daily ledger</h3>
         <a className="button secondary" href="/api/ledger.csv">Export CSV</a>
       </div>
-      <p className="hint">Records are stored locally in SQLite on this computer. Total P/L: <b className={signClass(total)}>¥{total}</b></p>
+      <p className="hint">Stored locally in SQLite on this computer. <b>settled</b> = confirmed actual bets, computed by the server; <b>manual</b> = typed in. Total P/L: <b className={signClass(total)}>¥{total}</b></p>
       <div className="table-wrap">
         <table className="bets">
-          <thead><tr><th>Date</th><th>Description</th><th>JC stake</th><th>JC rebate</th><th>JC paid</th><th>Crown #</th><th>Crown stake</th><th>Crown rebate</th><th>P/L</th><th></th></tr></thead>
+          <thead><tr><th>Date</th><th>Type</th><th>Description</th><th>JC stake</th><th>JC rebate</th><th>JC paid</th><th>Crown #</th><th>Crown stake</th><th>Crown rebate</th><th>P/L</th><th></th></tr></thead>
           <tbody>
-            {rows.length === 0 && <tr><td colSpan={10} className="muted">No records yet. Save a result from a plan.</td></tr>}
+            {rows.length === 0 && <tr><td colSpan={11} className="muted">No records yet. Record a settled transaction from the calculator.</td></tr>}
             {rows.map((r) => (
               <tr key={r.id}>
-                <td>{r.date}</td><td>{r.description}</td><td>{r.jc_total_stake}</td><td>{r.jc_rebate}</td><td>{r.jc_actual_payment}</td>
+                <td>{r.date}</td><td><em className={`tag ${r.entry_type === "settled" ? "actual" : "placed"}`}>{r.entry_type}</em></td>
+                <td>{r.description}</td><td>{r.jc_total_stake}</td><td>{r.jc_rebate}</td><td>{r.jc_actual_payment}</td>
                 <td>{r.crown_hedge_count}</td><td>{r.crown_total_stake}</td><td>{r.crown_rebate}</td>
                 <td className={signClass(r.final_pnl)}><b>{r.final_pnl}</b></td>
                 <td><button className="link" onClick={async () => { if (confirm("Delete this record?")) { await api.delLedger(r.id); reload(); } }}>✕</button></td>
@@ -255,65 +387,49 @@ export default function App() {
     { match: "", selection: "", jc_odds: "" },
   ]);
   const [stake, setStake] = useState("1000");
-  const [q1, setQ1] = useState<OddsIn>({ value: "", format: "hk" });
-  const [q2, setQ2] = useState<OddsIn>({ value: "", format: "hk" });
-  const [u1, setU1] = useState<OddsIn>({ value: "", format: "hk" });
-  const [res, setRes] = useState<PlanResponse | null>(null);
-  const [lastReq, setLastReq] = useState<PlanRequest | null>(null);
+  const [q1, setQ1] = useState<OddsIn>({ ...EMPTY_ODDS });
+  const [q2, setQ2] = useState<OddsIn>({ ...EMPTY_ODDS });
+  const [u1, setU1] = useState<OddsIn>({ ...EMPTY_ODDS });
+  const [res, setRes] = useState<{ fp: string; req: PlanRequest; data: PlanResponse } | null>(null);
+  const [actualH2, setActualH2] = useState<ActualH2 | null>(null);
   const [tab, setTab] = useState<PlanKey>("staged");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [rows, setRows] = useState<LedgerRow[]>([]);
-  const [toast, setToast] = useState("");
 
   const reload = () => api.ledger().then(setRows).catch(() => {});
   useEffect(() => { api.defaults().then(setSettings).catch((e) => setErr(String(e))); reload(); }, []);
 
+  const currentReq = (): PlanRequest | null => settings && ({
+    legs, jc_stake: stake, crown_against_leg1: q1, crown_against_leg2: q2,
+    crown_leg1_win: u1.value.trim() ? u1 : null, settings,
+  });
+  const cur = currentReq();
+  const fresh = res !== null && cur !== null && isFresh(res.fp, cur);
+
   const setLeg = (i: number, k: "match" | "selection" | "jc_odds", v: string) =>
     setLegs(legs.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
 
-  const loadExample = () => {
-    setLegs(EXAMPLE.legs); setStake(EXAMPLE.stake);
-    setQ1({ value: EXAMPLE.q1, format: "hk" }); setQ2({ value: EXAMPLE.q2, format: "hk" }); setU1({ value: EXAMPLE.u1, format: "hk" });
-  };
-  useEffect(() => {
-    if (settings && new URLSearchParams(location.search).has("example") && !res) {
-      loadExample();
-      calc({ legs: EXAMPLE.legs, jc_stake: EXAMPLE.stake, crown_against_leg1: { value: EXAMPLE.q1, format: "hk" },
-        crown_against_leg2: { value: EXAMPLE.q2, format: "hk" }, crown_leg1_win: { value: EXAMPLE.u1, format: "hk" }, settings });
-    }
-  }, [settings]);
-
   const calc = async (preset?: PlanRequest) => {
-    if (!settings) return;
-    setErr(""); setBusy(true);
-    const req: PlanRequest = preset ?? {
-      legs, jc_stake: stake, crown_against_leg1: q1, crown_against_leg2: q2,
-      crown_leg1_win: u1.value.trim() ? u1 : null, settings,
-    };
+    const req = preset ?? currentReq();
+    if (!req) return;
+    setErr(""); setBusy(true); setActualH2(null);
     try {
-      const r = await api.plan(req);
-      setRes(r); setLastReq(req); setTab(r.recommended);
+      const data = await api.plan(req);
+      setRes({ fp: fingerprint(req), req, data }); setTab(data.recommended);
     } catch (e) { setErr((e as Error).message); setRes(null); }
     finally { setBusy(false); }
   };
 
-  const saveToLedger = async (o: OutcomeView, plan: PlanView) => {
-    const placed = o.crown.filter((c) => c.placed);
-    const desc = `${legs.map((l) => l.match || "?").join(" + ")} · ${plan.name} · ${o.key}`;
-    try {
-      await api.addLedger({
-        date: today(), description: desc,
-        jc_total_stake: plan.summary.jc_gross_stake, jc_rebate: o.jc_rebate, jc_actual_payment: plan.summary.jc_actual_payment,
-        crown_hedge_count: placed.length,
-        crown_total_stake: fromCents(placed.reduce((a, c) => a + cents(c.stake), 0n)),
-        crown_rebate: fromCents(o.crown.reduce((a, c) => a + cents(c.rebate), 0n)),
-        final_pnl: o.net, note: "",
-      });
-      setToast(`Saved ${o.key} (¥${o.net}) to ledger`); setTimeout(() => setToast(""), 3000);
-      reload();
-    } catch (e) { setErr((e as Error).message); }
+  const loadExample = () => {
+    setLegs(EXAMPLE.legs); setStake(EXAMPLE.stake); setQ1(EXAMPLE.q1); setQ2(EXAMPLE.q2); setU1({ ...EMPTY_ODDS });
   };
+  useEffect(() => {
+    if (settings && new URLSearchParams(location.search).has("example") && !res) {
+      loadExample();
+      calc({ legs: EXAMPLE.legs, jc_stake: EXAMPLE.stake, crown_against_leg1: EXAMPLE.q1, crown_against_leg2: EXAMPLE.q2, crown_leg1_win: null, settings });
+    }
+  }, [settings]);
 
   return (
     <div className="app">
@@ -324,7 +440,6 @@ export default function App() {
           <button className={view === "ledger" ? "active" : ""} onClick={() => setView("ledger")}>Ledger ({rows.length})</button>
         </nav>
       </header>
-      {toast && <div className="toast">{toast}</div>}
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
@@ -343,16 +458,17 @@ export default function App() {
                 </fieldset>
               ))}
             </div>
-            <Field label="JC stake ¥" value={stake} onChange={setStake} />
+            <Field label="JC stake ¥" value={stake} onChange={setStake} hint={settings ? `Multiple of ¥${settings.jc_increment}` : undefined} />
           </section>
 
           <section className="card">
             <h3>Crown hedge odds</h3>
-            <p className="hint">Enter odds for the Crown bet that wins exactly when the JC leg loses (e.g. double chance or handicap against the JC pick).</p>
+            <p className="hint">Each Crown bet must win <b>exactly</b> when the JC leg loses and lose exactly when it wins — no push, no half results. Supported: double chance, two-way moneyline, half-ball handicap (±0.5, ±1.5…). Whole and quarter handicap lines are not supported in this release.</p>
             <div className="grid three">
               <OddsField label="Against leg 1" odds={q1} onChange={setQ1} />
               <OddsField label="Against leg 2 (now)" odds={q2} onChange={setQ2} hint="Used as PROJECTED odds for the staged plan." />
-              <OddsField label="Leg 1 WIN at Crown (optional)" odds={u1} onChange={setU1} hint="Enables a Crown 2-leg parlay hedge (leg 1 win × leg 2 against)." />
+              <OddsField label="Leg 1 WIN at Crown (optional)" odds={u1} onChange={setU1}
+                hint={settings?.crown_parlay_rules_confirmed ? "Enables a Crown 2-leg parlay hedge." : "Parlay hedge disabled until Crown parlay rules are confirmed in settings."} />
             </div>
           </section>
 
@@ -367,35 +483,41 @@ export default function App() {
           <button className="primary" disabled={busy || !settings} onClick={() => calc()}>{busy ? "Calculating…" : "Calculate hedge plans"}</button>
           {err && <div className="error">{err}</div>}
 
-          {res && lastReq && (
+          {res && !fresh && (
+            <div className="stale card">⚠ Inputs changed since the last calculation. Previous results were cleared — press <b>Calculate hedge plans</b> again.</div>
+          )}
+
+          {res && fresh && (
             <>
               <section className="card">
+                <div className="simbanner">SIMULATION — current/projected odds. Not a record of actual bets.</div>
                 <h3>JC ticket</h3>
                 <div className="stats">
-                  <Stat label="Combined odds" value={res.jc.combined_odds} />
-                  <Stat label="Gross stake" value={`¥${res.jc.gross_stake}`} />
-                  <Stat label="Rebate" value={`¥${res.jc.rebate}`} />
-                  <Stat label="Actual payment" value={`¥${res.jc.actual_payment}`} />
-                  <Stat label="Winning payout" value={`¥${res.jc.winning_payout}`} />
+                  <Stat label="Combined odds" value={res.data.jc.combined_odds} />
+                  <Stat label="Gross stake" value={`¥${res.data.jc.gross_stake}`} />
+                  <Stat label="Rebate" value={`¥${res.data.jc.rebate}`} />
+                  <Stat label="Actual payment" value={`¥${res.data.jc.actual_payment}`} />
+                  <Stat label="Winning payout" value={`¥${res.data.jc.winning_payout}`} />
                 </div>
               </section>
               <section className="card">
                 <div className="tabs">
                   {PLAN_TABS.map((t) => (
                     <button key={t.key} className={tab === t.key ? "active" : ""} onClick={() => setTab(t.key)}>
-                      {t.label}<small className={signClass(res.plans[t.key].summary.worst)}>worst ¥{res.plans[t.key].summary.worst}</small>
-                      {res.recommended === t.key && <em className="tag rec">best</em>}
+                      {t.label}<small className={signClass(res.data.plans[t.key].summary.worst)}>worst ¥{res.data.plans[t.key].summary.worst}</small>
+                      {res.data.recommended === t.key && <em className="tag rec">best</em>}
                     </button>
                   ))}
                 </div>
-                {res.recommended === tab && <p className="hint">Recommended: {res.recommendation_note}</p>}
-                <h3>{res.plans[tab].name}</h3>
-                <PlanPanel plan={res.plans[tab]} onSave={saveToLedger} />
+                {res.data.recommended === tab && <p className="hint">Recommended: {res.data.recommendation_note}</p>}
+                <h3>{res.data.plans[tab].name}</h3>
+                <PlanPanel plan={res.data.plans[tab]} />
               </section>
-              {tab === "staged" && <Restage req={lastReq} staged={res.plans.staged} onSave={saveToLedger} />}
+              {tab === "staged" && <Restage req={res.req} staged={res.data.plans.staged} onActual={setActualH2} />}
+              <RecordActual key={res.fp + (actualH2 ? fingerprint(actualH2) : "")} req={res.req} plans={res.data.plans} actualH2={actualH2} onSaved={reload} />
               <section className="card">
                 <h4>Assumptions</h4>
-                <ul className="assumptions">{res.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>
+                <ul className="assumptions">{res.data.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>
               </section>
             </>
           )}

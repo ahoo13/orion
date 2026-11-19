@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from orion import __version__
 
 from . import ledger, service
-from .schemas import LedgerIn, PlanRequest, RestageRequest, SettingsIn
+from .schemas import LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
 
 app = FastAPI(title="ORION", version=__version__)
 DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
@@ -51,6 +51,22 @@ def ocr():
     raise HTTPException(status_code=501, detail="Screenshot OCR arrives in M3. Enter odds manually.")
 
 
+@app.post("/api/settle/preview")
+def settle_preview(req: SettleRequest):
+    """Compute an actual settlement WITHOUT saving it (nothing is recorded)."""
+    return service.settle(req, require_confirmation=False)
+
+
+@app.post("/api/ledger/settle")
+def ledger_settle(req: SettleRequest):
+    """Record an ACTUAL settled transaction; all money recomputed server-side."""
+    record = service.settle(req)
+    try:
+        return ledger.add_settled(record)
+    except ledger.LedgerError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
 @app.get("/api/ledger")
 def ledger_list():
     return ledger.all_rows()
@@ -58,9 +74,10 @@ def ledger_list():
 
 @app.post("/api/ledger")
 def ledger_add(entry: LedgerIn):
+    """Manual entry (marked entry_type='manual')."""
     try:
         return ledger.add(entry)
-    except Exception as e:  # invalid decimal
+    except ledger.LedgerError as e:
         raise HTTPException(status_code=422, detail=f"invalid ledger entry: {e}") from e
 
 

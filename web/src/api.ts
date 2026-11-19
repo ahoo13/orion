@@ -1,7 +1,12 @@
 // Types mirror orion/api/schemas.py. All numbers are strings (exact decimals).
 
 export type OddsFormat = "decimal" | "hk";
-export interface OddsIn { value: string; format: OddsFormat; source?: "manual" | "ocr" | "import" }
+// Binary markets only. Handicap: half-ball lines (x.5) only - enforced by the server.
+export type CrownMarket = "double_chance" | "moneyline" | "handicap";
+export interface OddsIn {
+  value: string; format: OddsFormat; source?: "manual" | "ocr" | "import";
+  market?: CrownMarket | null; line?: string | null;
+}
 export interface RebateIn {
   rate: string;
   eligibility: "all" | "loss_only" | "win_only" | "none";
@@ -12,6 +17,7 @@ export interface Settings {
   jc_rebate: RebateIn;
   crown_rebate: RebateIn;
   jc_rebate_confirmed: boolean;
+  crown_parlay_rules_confirmed: boolean;
   jc_budget: string;
   crown_budget: string;
   jc_increment: string;
@@ -36,6 +42,7 @@ export interface BetView {
 export interface CrownLine { name: string; placed: boolean; stake: string; payout: string; rebate: string; result: string }
 export interface OutcomeView {
   key: string; label: string; jc_payout: string; jc_rebate: string; crown: CrownLine[];
+  crown_stake_total: string; crown_rebate_total: string;
   turnover: string; net_cash_cost: string; payouts: string; rebates: string; net: string; roi_pct: string;
 }
 export interface Summary {
@@ -56,9 +63,22 @@ export interface PlanResponse {
   assumptions: string[];
 }
 export interface LedgerRow {
-  id: number; date: string; description: string; jc_total_stake: string; jc_rebate: string;
+  id: number; date: string; entry_type: "settled" | "manual"; description: string; jc_total_stake: string; jc_rebate: string;
   jc_actual_payment: string; crown_hedge_count: number; crown_total_stake: string;
-  crown_rebate: string; final_pnl: string; note: string; created_at: string;
+  crown_rebate: string; final_pnl: string; note: string; details: string; created_at: string;
+}
+export type CrownBetKind = "against_leg1" | "against_leg2" | "parlay";
+export interface CrownBetIn {
+  kind: CrownBetKind; stake: string; odds: OddsIn; parlay_leg1_win_odds?: OddsIn | null; placed_after_leg1: boolean;
+}
+export interface SettleRequest {
+  date: string; description: string; note: string; legs: Leg[]; jc_stake: string;
+  crown_bets: CrownBetIn[]; leg1_result: "W" | "L"; leg2_result: "W" | "L"; confirm_actual: boolean; settings: Settings;
+}
+export interface SettleResult {
+  entry_type: "settled"; scenario: string; jc_total_stake: string; jc_rebate: string; jc_actual_payment: string;
+  jc_payout: string; crown_hedge_count: number; crown_total_stake: string; crown_rebate: string; crown_payout: string;
+  final_pnl: string; details: { warnings: string[]; crown_bets: { name: string; result: string; decimal_odds: string }[] };
 }
 
 async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -81,7 +101,8 @@ export const api = {
   restage: (req: PlanRequest & { h1_stake: string; leg1_result: "W" | "L"; actual_crown_against_leg2: OddsIn | null }) =>
     call<PlanView>("POST", "/api/restage", req),
   ledger: () => call<LedgerRow[]>("GET", "/api/ledger"),
-  addLedger: (e: Omit<LedgerRow, "id" | "created_at">) => call<LedgerRow>("POST", "/api/ledger", e),
+  settlePreview: (r: SettleRequest) => call<SettleResult>("POST", "/api/settle/preview", r),
+  settle: (r: SettleRequest) => call<LedgerRow>("POST", "/api/ledger/settle", r),
   delLedger: (id: number) => call<unknown>("DELETE", `/api/ledger/${id}`),
 };
 

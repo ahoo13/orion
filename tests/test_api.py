@@ -13,10 +13,12 @@ REQ = {
     "legs": [{"match": "Team A v Team B", "selection": "A win", "jc_odds": "1.80"},
              {"match": "Team C v Team D", "selection": "C win", "jc_odds": "1.90"}],
     "jc_stake": "1000",
-    "crown_against_leg1": {"value": "0.95", "format": "hk"},
-    "crown_against_leg2": {"value": "0.90", "format": "hk"},
-    "crown_leg1_win": {"value": "0.90", "format": "hk"},
+    # Crown market type is a required input since the M2 release fixes (binary markets only).
+    "crown_against_leg1": {"value": "0.95", "format": "hk", "market": "double_chance"},
+    "crown_against_leg2": {"value": "0.90", "format": "hk", "market": "double_chance"},
+    "crown_leg1_win": {"value": "0.90", "format": "hk", "market": "moneyline"},
 }
+ACTUAL_100 = {"value": "1.00", "format": "hk", "market": "double_chance"}
 
 
 @unittest.skipIf(TestClient is None, "fastapi not installed")
@@ -68,7 +70,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn("ACTUAL", r.json()["detail"])
 
     def test_restage_actual_odds(self):
-        body = dict(REQ, h1_stake="854", leg1_result="W", actual_crown_against_leg2={"value": "1.00", "format": "hk"})
+        body = dict(REQ, h1_stake="854", leg1_result="W", actual_crown_against_leg2=ACTUAL_100)
         j = self.c.post("/api/restage", json=body).json()
         self.assertEqual([o["net"] for o in j["outcomes"]], ["50.10", "50.10"])
         self.assertEqual(j["actual_odds_used"], "2")

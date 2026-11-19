@@ -20,7 +20,7 @@ try:
 except ImportError:
     HAVE = False
 
-from tests.test_api import REQ  # noqa: E402
+from tests.test_api import ACTUAL_100, REQ  # noqa: E402
 
 
 def _free_port() -> int:
@@ -78,7 +78,7 @@ class EndToEnd(unittest.TestCase):
                          ["-37.65", "-37.65", "-37.35", "-37.35"])
         h1 = [b for b in plan["plans"]["staged"]["bets"] if "H1" in b["name"]][0]["stake"]
         re = self.post("/api/restage", dict(REQ, h1_stake=h1, leg1_result="W",
-                                            actual_crown_against_leg2={"value": "1.00", "format": "hk"}))
+                                            actual_crown_against_leg2=ACTUAL_100))
         ww = re["outcomes"][0]
         self.assertEqual(ww["net"], "50.10")
         row = self.post("/api/ledger", {"date": "2026-11-19", "description": "e2e", "jc_total_stake": "1000.00",

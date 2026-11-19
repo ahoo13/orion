@@ -85,6 +85,19 @@ table.mini tr.sep td { border-top: 2px solid var(--line); }
 .save-row select { flex: 1 1 220px; width: auto; }
 .row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .assumptions { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13.5px; }
+.odds-row input.line { width: 96px; flex: none; }
+.field > select { margin-bottom: 6px; }
+.stale { background: var(--warn-bg); color: var(--warn-ink); font-weight: 600; }
+.simbanner { background: var(--proj-bg); color: var(--proj); font-weight: 700; font-size: 12.5px; letter-spacing: .04em; padding: 6px 10px; border-radius: 8px; margin-bottom: 12px; }
+.card.actual { border: 2px solid var(--act); }
+.row-wrap { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0 10px; }
+.chip { background: transparent; border: 1px solid var(--line); color: var(--ink); padding: 5px 12px; border-radius: 999px; }
+.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.betrow { margin-bottom: 10px; }
+.preview { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
+.check.confirm { font-weight: 600; margin: 12px 0; align-items: flex-start; }
+.check.confirm input { margin-top: 3px; }
+.okmsg { background: var(--act-bg); color: var(--act); padding: 10px 12px; border-radius: 8px; margin-top: 10px; font-weight: 600; }
 footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 20px; }
 @media (max-width: 600px) {
   .app { padding: 0 12px 30px; }

@@ -1,9 +1,13 @@
 """Translate API requests into engine calls and engine results into display JSON.
 
-Uses the frozen M1 engine primitives (markets, optimizer, portfolio) only.
+Uses the M1 engine primitives (markets, optimizer, portfolio). This release is BINARY:
+every Crown hedge must settle as a full win or full loss (see ``_crown_odds``).
+All money shown anywhere (UI, ledger, CSV) comes from ``money()`` applied once to an
+exact Decimal total -- never from sums of rounded parts.
 """
 from __future__ import annotations
 
+import re
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Optional
 
@@ -11,11 +15,11 @@ from orion.engine.config import CROWN, JC, BookConfig
 from orion.engine.markets import WIN_LOSE, accumulator, selection_map, single
 from orion.engine.money import ZERO, D, money
 from orion.engine.odds import OddsFormat, to_decimal_odds
-from orion.engine.optimizer import optimize
+from orion.engine.optimizer import BudgetError, optimize
 from orion.engine.portfolio import Bet, Outcome, Report, ScenarioSpace, evaluate
 from orion.engine.rebate import Eligibility, RebatePolicy, Timing
 
-from .schemas import OddsIn, PlanRequest, RebateIn, RestageRequest, SettingsIn
+from .schemas import OddsIn, PlanRequest, RebateIn, RestageRequest, SettingsIn, SettleRequest
 
 SPACE = ScenarioSpace.of(WIN_LOSE, WIN_LOSE)
 ALL = SPACE.labels()  # ["W|W", "W|L", "L|W", "L|L"]
@@ -27,6 +31,8 @@ LABELS = {
 }
 LEG_WINS = selection_map(WIN_LOSE, ["W"])
 LEG_FAILS = selection_map(WIN_LOSE, ["L"])
+PARLAY_DISABLED = ("Crown 2-leg parlay hedges are disabled until the Crown accumulator rebate/settlement "
+                   "rules are confirmed (Settings: 'Crown parlay rules confirmed').")
 
 
 class InputError(ValueError):
@@ -34,17 +40,23 @@ class InputError(ValueError):
 
 
 def s(x: Decimal) -> str:
+    """THE canonical money formatter (0.01, half-up) used for every displayed/stored amount."""
     return str(money(x))
 
 
-def _num(text: str, what: str) -> Decimal:
+def _num(text, what: str) -> Decimal:
     try:
         v = D(str(text).strip())
     except Exception as e:  # noqa: BLE001
         raise InputError(f"{what}: '{text}' is not a number") from e
     if not v.is_finite():
-        raise InputError(f"{what}: not a finite number")
+        raise InputError(f"{what}: must be a finite number")
     return v
+
+
+def _on_grid(v: Decimal, inc: Decimal, what: str) -> None:
+    if (v / inc) != (v / inc).to_integral_value():
+        raise InputError(f"{what} {v} is not a multiple of the stake increment {inc}")
 
 
 def _odds(o: OddsIn, what: str) -> Decimal:
@@ -53,6 +65,25 @@ def _odds(o: OddsIn, what: str) -> Decimal:
         return to_decimal_odds(v, OddsFormat(o.format))
     except ValueError as e:
         raise InputError(f"{what}: {e}") from e
+
+
+def _crown_odds(o: Optional[OddsIn], what: str) -> Decimal:
+    """Crown quote for a BINARY outcome. Rejects markets that can push or settle by halves."""
+    if o is None or not str(o.value).strip():
+        raise InputError(f"{what}: odds are required")
+    if o.market is None:
+        raise InputError(f"{what}: select the Crown market type (double chance, moneyline, or half-ball handicap)")
+    if o.market == "handicap":
+        if not o.line or not str(o.line).strip():
+            raise InputError(f"{what}: enter the handicap line (e.g. +0.5)")
+        line = _num(o.line, f"{what} handicap line")
+        if (abs(line) * 2) % 2 != 1:  # only x.5 lines settle as full win / full loss
+            raise InputError(
+                f"{what}: handicap line {line} is not supported. Only half-ball lines (±0.5, ±1.5, ...) are "
+                "supported in this release; whole lines can push and quarter lines settle by halves.")
+    elif o.line not in (None, ""):
+        raise InputError(f"{what}: a line is only valid for the handicap market")
+    return _odds(o, what)
 
 
 def _policy(r: RebateIn, confirmed: bool, note: str) -> RebatePolicy:
@@ -94,10 +125,13 @@ def _jc_rounding(st: SettingsIn):
     return None
 
 
-def build_jc(req: PlanRequest, books) -> Bet:
+def build_jc(req, books, check_budget: bool = True) -> Bet:
     stake = _num(req.jc_stake, "JC stake")
     if stake <= 0:
         raise InputError("JC stake must be positive")
+    _on_grid(stake, books[JC].increment, "JC stake")
+    if check_budget and stake > books[JC].budget:
+        raise InputError(f"JC stake {stake} exceeds the JC budget {books[JC].budget}")
     o1 = _num(req.legs[0].jc_odds, "JC leg 1 odds")
     o2 = _num(req.legs[1].jc_odds, "JC leg 2 odds")
     for o in (o1, o2):
@@ -108,54 +142,82 @@ def build_jc(req: PlanRequest, books) -> Bet:
     cap = req.settings.jc_payout_cap
     if cap not in (None, ""):
         c = _num(cap, "JC payout cap")
+        if c <= 0:
+            raise InputError("JC payout cap must be a positive amount (leave blank for no cap)")
         for k, out in acc.outcomes.items():
             if out.returned_per_unit * stake > c:
                 acc.outcomes[k] = Outcome(c / stake, out.settlement)
     return acc
 
 
+def _optimize(bets, scenarios, books):
+    try:
+        return optimize(bets, scenarios, books)
+    except BudgetError as e:
+        raise InputError(str(e)) from e
+
+
 # ------------------------------------------------------------------ rendering
 
 def _bet_view(b: Bet, stake: Decimal, odds_source: str) -> dict:
+    # winning payout = the largest amount this bet can actually return (cap/rounding applied)
+    best = max((stake * o.returned_per_unit for o in b.outcomes.values()), default=ZERO)
     return {
         "name": b.name, "book": b.book, "kind": b.kind, "odds": str(b.odds.normalize()),
         "odds_source": odds_source, "stake": s(stake), "stake_exact": str(stake),
         "conditional": b.placed_in is not None,
         "condition": "only if Leg 1 wins" if b.placed_in is not None else "placed now",
-        "winning_payout": s(stake * b.odds),
+        "winning_payout": s(best),
     }
+
+
+def _outcome_exact(bets, stakes, books, sc: str) -> dict:
+    """Canonical exact settlement of one scenario (shared by plan views and the ledger)."""
+    jc_payout = jc_rebate = cr_payout = cr_rebate = cr_stake = upfront = turnover = ZERO
+    lines = []
+    for b in bets:
+        st = stakes[b.name]
+        placed = b.is_placed(sc)
+        o = b.outcomes[sc]
+        pol = books[b.book].rebate
+        pay = st * o.returned_per_unit if placed else ZERO
+        reb = pol.rebate(st, o.settlement) if placed else ZERO
+        if placed:
+            upfront += pol.upfront_amount(st)
+            turnover += st
+        if b.book == JC:
+            jc_payout += pay
+            jc_rebate += reb
+        else:
+            cr_payout += pay
+            cr_rebate += reb
+            if placed:
+                cr_stake += st
+            lines.append({"name": b.name, "placed": placed and st > 0, "stake": st if placed else ZERO,
+                          "payout": pay, "rebate": reb, "result": o.settlement.status.value})
+    payouts = jc_payout + cr_payout
+    rebates = jc_rebate + cr_rebate
+    return {"jc_payout": jc_payout, "jc_rebate": jc_rebate, "crown_payout": cr_payout, "crown_rebate": cr_rebate,
+            "crown_stake": cr_stake, "crown": lines, "turnover": turnover, "cash": turnover - upfront,
+            "payouts": payouts, "rebates": rebates, "net": payouts - turnover + rebates}
 
 
 def render(name: str, bets: list[Bet], stakes: dict[str, Decimal], books, report: Report,
            odds_sources: dict[str, str], notes: list[str]) -> dict:
-    jc_pol = books[JC].rebate
     outcomes = []
     for r in report.scenarios:
         sc = r.scenario
-        lines = []
-        jc_payout = jc_rebate = upfront = ZERO
-        for b in bets:
-            st = stakes[b.name]
-            placed = b.is_placed(sc)
-            o = b.outcomes[sc]
-            pol = books[b.book].rebate
-            pay = st * o.returned_per_unit if placed else ZERO
-            reb = pol.rebate(st, o.settlement) if placed else ZERO
-            if placed:
-                upfront += pol.upfront_amount(st)
-            if b.book == JC:
-                jc_payout += pay
-                jc_rebate += reb
-            else:
-                lines.append({"name": b.name, "placed": placed and st > 0, "stake": s(st if placed else ZERO),
-                              "payout": s(pay), "rebate": s(reb), "result": o.settlement.status.value})
-        cash = r.stakes - upfront
+        e = _outcome_exact(bets, stakes, books, sc)
+        if e["net"] != r.net:  # two independent exact paths must agree
+            raise RuntimeError(f"settlement mismatch in {sc}: {e['net']} != {r.net}")
         outcomes.append({
             "key": sc, "label": LABELS.get(sc, sc),
-            "jc_payout": s(jc_payout), "jc_rebate": s(jc_rebate), "crown": lines,
-            "turnover": s(r.stakes), "net_cash_cost": s(cash), "payouts": s(r.payouts),
-            "rebates": s(r.rebates), "net": s(r.net),
-            "roi_pct": str(money(r.net / r.stakes * 100)) if r.stakes else "0.00",
+            "jc_payout": s(e["jc_payout"]), "jc_rebate": s(e["jc_rebate"]),
+            "crown": [dict(l, stake=s(l["stake"]), payout=s(l["payout"]), rebate=s(l["rebate"])) for l in e["crown"]],
+            "crown_stake_total": s(e["crown_stake"]), "crown_rebate_total": s(e["crown_rebate"]),
+            "turnover": s(e["turnover"]), "net_cash_cost": s(e["cash"]), "payouts": s(e["payouts"]),
+            "rebates": s(e["rebates"]), "net": s(e["net"]),
+            "roi_pct": s(e["net"] / e["turnover"] * 100) if e["turnover"] else "0.00",
         })
     jc = report.books.get(JC)
     crown = report.books.get(CROWN)
@@ -167,19 +229,19 @@ def render(name: str, bets: list[Bet], stakes: dict[str, Decimal], books, report
             "jc_gross_stake": s(jc.gross_stake) if jc else "0.00",
             "jc_rebate_nominal": s(jc.nominal_rebate) if jc else "0.00",
             "jc_actual_payment": s(jc.actual_cash_cost) if jc else "0.00",
-            # from settled outcomes so a configured payout cap / rounding is reflected
-            "jc_winning_payout": max((o["jc_payout"] for o in outcomes), key=D) if jc else "0.00",
+            "jc_winning_payout": s(max(jc.payout_by_scenario.values())) if jc else "0.00",
             "crown_total_stake": s(crown.gross_stake) if crown else "0.00",
             "crown_rebate_nominal": s(crown.nominal_rebate) if crown else "0.00",
             "crown_hedge_count": sum(1 for b in bets if b.book == CROWN and stakes[b.name] > 0),
             "total_turnover": s(report.total_invested),
             "best": s(report.max_profit), "worst": s(report.min_profit),
             "worst_case_loss": s(report.worst_case_loss),
-            "roi_min_pct": str(money(report.roi_min * 100)), "roi_max_pct": str(money(report.roi_max * 100)),
+            "roi_min_pct": s(report.roi_min * 100), "roi_max_pct": s(report.roi_max * 100),
             "no_loss": report.no_loss, "label": report.label,
         },
         "warnings": report.warnings,
         "notes": notes,
+        "kind": "simulation",
     }
 
 
@@ -187,43 +249,46 @@ def render(name: str, bets: list[Bet], stakes: dict[str, Decimal], books, report
 
 def _hedges(req: PlanRequest, books):
     cb = books[CROWN]
-    q1 = _odds(req.crown_against_leg1, "Crown odds against leg 1")
-    q2 = _odds(req.crown_against_leg2, "Crown odds against leg 2")
+    q1 = _crown_odds(req.crown_against_leg1, "Crown odds against leg 1")
+    q2 = _crown_odds(req.crown_against_leg2, "Crown odds against leg 2")
     h1 = single("Crown H1: against leg 1", cb, q1, SPACE, 0, LEG_FAILS)
     return cb, q1, q2, h1
+
+
+def _parlay_requested(o: Optional[OddsIn]) -> bool:
+    return o is not None and bool(str(o.value).strip())
 
 
 def plan_all(req: PlanRequest) -> dict:
     books = books_from(req.settings)
     acc = build_jc(req, books)
-    if acc.stake > books[JC].budget:
-        raise InputError(f"JC stake {acc.stake} exceeds JC budget {books[JC].budget}")
     cb, q1, q2, h1 = _hedges(req, books)
 
-    # 0) no hedge
     nh = evaluate([acc], ALL, books)
     plans = {"no_hedge": render("No additional hedge", [acc], {acc.name: acc.stake}, books, nh, {}, [])}
 
-    # 1) immediate: H1 + H2 single (+ Crown parlay if leg-1-win odds given), all placed now
     h2 = single("Crown H2: against leg 2", cb, q2, SPACE, 1, LEG_FAILS)
     im_bets = [acc, h1, h2]
-    if req.crown_leg1_win is not None and req.crown_leg1_win.value.strip():
-        u1 = _odds(req.crown_leg1_win, "Crown odds for leg 1 win")
-        im_bets.append(accumulator("Crown H3: parlay leg1 W + leg2 L", cb,
-                                   [(0, u1, LEG_WINS), (1, q2, LEG_FAILS)], SPACE))
-    im = optimize(im_bets, ALL, books)
-    im_notes = list(im.notes)
+    im_notes = []
+    if _parlay_requested(req.crown_leg1_win):
+        if req.settings.crown_parlay_rules_confirmed:
+            u1 = _crown_odds(req.crown_leg1_win, "Crown odds for leg 1 win")
+            im_bets.append(accumulator("Crown H3: parlay leg1 W + leg2 L", cb,
+                                       [(0, u1, LEG_WINS), (1, q2, LEG_FAILS)], SPACE))
+        else:
+            im_notes.append(PARLAY_DISABLED)
+    im = _optimize(im_bets, ALL, books)
+    im_notes = im_notes + list(im.notes)
     if len(im_bets) == 3:
-        im_notes.append("No Crown odds for leg 1 WIN entered, so no Crown parlay hedge was considered. "
-                        "Two singles alone usually cannot reduce a parlay's worst case.")
+        im_notes.append("Immediate plan uses Crown singles only. Two singles usually cannot reduce a "
+                        "parlay's worst case; the optimizer then keeps the hedge at zero.")
     plans["immediate"] = render("Immediate hedge (all Crown bets now)", im_bets, im.stakes, books, im.report,
                                 {}, im_notes)
 
-    # 2) staged: H1 now, H2 only after leg 1 wins, sized on PROJECTED odds
     h2s = single("Crown H2: against leg 2 (staged)", cb, q2, SPACE, 1, LEG_FAILS,
                  placed_in=[l for l in ALL if l.startswith("W")])
     st_bets = [acc, h1, h2s]
-    st = optimize(st_bets, ALL, books)
+    st = _optimize(st_bets, ALL, books)
     staged = render("Staged hedge (H2 after leg 1 settles)", st_bets, st.stakes, books, st.report,
                     {h2s.name: "projected"}, list(st.notes))
     staged["branches"] = {
@@ -236,12 +301,13 @@ def plan_all(req: PlanRequest) -> dict:
     worst = {k: D(plans[k]["summary"]["worst"]) for k in order}
     best_key = max(order, key=lambda k: (worst[k], -order.index(k)))
     return {
+        "kind": "simulation",
         "jc": {
             "combined_odds": str(acc.odds.normalize()),
             "gross_stake": s(acc.stake),
             "rebate": s(acc.stake * books[JC].rebate.rate),
             "actual_payment": s(acc.stake - books[JC].rebate.upfront_amount(acc.stake)),
-            "winning_payout": s(acc.outcomes["W|W"].returned_per_unit * acc.stake),
+            "winning_payout": s(max(o.returned_per_unit for o in acc.outcomes.values()) * acc.stake),
         },
         "plans": plans,
         "recommended": best_key,
@@ -261,6 +327,9 @@ def restage(req: RestageRequest) -> dict:
     h1_stake = _num(req.h1_stake, "H1 stake")
     if h1_stake < 0:
         raise InputError("H1 stake must be >= 0")
+    _on_grid(h1_stake, books[CROWN].increment, "H1 stake")
+    if h1_stake > books[CROWN].budget:
+        raise InputError(f"H1 stake {h1_stake} exceeds the Crown budget {books[CROWN].budget}")
     h1 = single("Crown H1: against leg 1", cb, q1, SPACE, 0, LEG_FAILS, stake=h1_stake)
 
     if req.leg1_result == "L":
@@ -271,17 +340,98 @@ def restage(req: RestageRequest) -> dict:
         out["actual_odds_used"] = None
         return out
 
-    if req.actual_crown_against_leg2 is None or not req.actual_crown_against_leg2.value.strip():
+    if req.actual_crown_against_leg2 is None or not str(req.actual_crown_against_leg2.value).strip():
         raise InputError("Leg 1 won: enter the ACTUAL current Crown odds against leg 2. "
                          "Projected odds are never reused for the second hedge.")
-    q2a = _odds(req.actual_crown_against_leg2, "Actual Crown odds against leg 2")
+    q2a = _crown_odds(req.actual_crown_against_leg2, "Actual Crown odds against leg 2")
     branch = [l for l in ALL if l.startswith("W")]
     h2 = single("Crown H2: against leg 2 (actual odds)", cb, q2a, SPACE, 1, LEG_FAILS, placed_in=branch)
-    res = optimize([acc, h1, h2], branch, books)
+    res = _optimize([acc, h1, h2], branch, books)
     out = render("Leg 1 WON - second hedge at ACTUAL odds", [acc, h1, h2], res.stakes, books, res.report,
                  {h2.name: "actual", h1.name: "placed"}, list(res.notes))
     out["actual_odds_used"] = str(q2a.normalize())
     return out
+
+
+# -------------------------------------------------------------- actual settlement
+
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
+    """Compute an ACTUAL settled transaction from confirmed bets and results.
+
+    Nothing from a plan/simulation is trusted: every stake, odds and result is supplied
+    explicitly and confirmed by the user, and all money is recomputed here. The preview
+    endpoint calls this with require_confirmation=False and never saves.
+    """
+    if require_confirmation and not req.confirm_actual:
+        raise InputError("Confirm that these bets were actually placed at these odds and that both "
+                         "leg results are final before recording.")
+    if not _DATE.match(req.date):
+        raise InputError("date must be YYYY-MM-DD")
+    books = books_from(req.settings)
+    acc = build_jc(req, books, check_budget=False)
+    sc = f"{req.leg1_result}|{req.leg2_result}"
+    cb = books[CROWN]
+    bets: list[Bet] = [acc]
+    stakes = {acc.name: acc.stake}
+    details = []
+    for i, cbet in enumerate(req.crown_bets, 1):
+        st = _num(cbet.stake, f"Crown bet {i} stake")
+        if st <= 0:
+            raise InputError(f"Crown bet {i}: stake must be positive")
+        _on_grid(st, cb.increment, f"Crown bet {i} stake")
+        if cbet.placed_after_leg1 and req.leg1_result != "W":
+            raise InputError(f"Crown bet {i} is marked as placed after leg 1 settled, but leg 1 LOST - "
+                             "a staged second hedge cannot exist in that case.")
+        name = f"Crown bet {i}: {cbet.kind}"
+        if cbet.kind == "parlay":
+            if not req.settings.crown_parlay_rules_confirmed:
+                raise InputError(PARLAY_DISABLED)
+            u1 = _crown_odds(cbet.parlay_leg1_win_odds, f"Crown bet {i} leg 1 win odds")
+            q2 = _crown_odds(cbet.odds, f"Crown bet {i} odds against leg 2")
+            b = accumulator(name, cb, [(0, u1, LEG_WINS), (1, q2, LEG_FAILS)], SPACE, stake=st)
+        else:
+            q = _crown_odds(cbet.odds, f"Crown bet {i} odds")
+            leg = 0 if cbet.kind == "against_leg1" else 1
+            b = single(name, cb, q, SPACE, leg, LEG_FAILS, stake=st)
+        bets.append(b)
+        stakes[name] = st
+        details.append({"name": name, "stake": str(st), "decimal_odds": str(b.odds.normalize()),
+                        "market": cbet.odds.market, "line": cbet.odds.line,
+                        "placed_after_leg1": cbet.placed_after_leg1,
+                        "result": b.outcomes[sc].settlement.status.value})
+
+    e = _outcome_exact(bets, stakes, books, sc)
+    rep = evaluate(bets, [sc], books)
+    if rep.scenarios[0].net != e["net"]:
+        raise RuntimeError("settlement mismatch")
+    warnings = list(rep.warnings)
+    cr_total = sum((st for n, st in stakes.items() if n != acc.name), ZERO)
+    if acc.stake > books[JC].budget:
+        warnings.append(f"JC stake exceeds the configured JC budget {books[JC].budget}.")
+    if cr_total > cb.budget:
+        warnings.append(f"Crown stakes exceed the configured Crown budget {cb.budget}.")
+    return {
+        "entry_type": "settled",
+        "date": req.date,
+        "description": req.description,
+        "note": req.note,
+        "scenario": sc,
+        "jc_total_stake": s(acc.stake),
+        "jc_rebate": s(e["jc_rebate"]),
+        "jc_actual_payment": s(acc.stake - books[JC].rebate.upfront_amount(acc.stake)),
+        "jc_payout": s(e["jc_payout"]),
+        "crown_hedge_count": len(req.crown_bets),
+        "crown_total_stake": s(e["crown_stake"]),
+        "crown_rebate": s(e["crown_rebate"]),
+        "crown_payout": s(e["crown_payout"]),
+        "final_pnl": s(e["net"]),
+        "details": {"legs": [l.model_dump() for l in req.legs], "jc_combined_odds": str(acc.odds.normalize()),
+                    "crown_bets": details, "warnings": warnings,
+                    "exact": {k: str(e[k]) for k in ("jc_rebate", "crown_rebate", "net")}},
+    }
 
 
 def _pct(rate: str) -> str:
@@ -290,15 +440,18 @@ def _pct(rate: str) -> str:
 
 
 def _assumptions(st: SettingsIn) -> list[str]:
-    a = [
+    return [
         f"JC rebate {_pct(st.jc_rebate.rate)}% of stake, eligibility '{st.jc_rebate.eligibility}', "
         f"timing '{st.jc_rebate.timing}'" + ("" if st.jc_rebate_confirmed else " (UNCONFIRMED)."),
         f"Crown rebate {_pct(st.crown_rebate.rate)}% of stake, eligibility '{st.crown_rebate.eligibility}', "
         f"pushed stake {'qualifies' if st.crown_rebate.include_push else 'does not qualify'}.",
-        "Crown hedge odds must be for the outcome that wins exactly when the JC leg loses "
-        "(e.g. double chance / AH against the JC selection).",
+        "BINARY markets only: Crown hedges must settle as a full win exactly when the JC leg loses "
+        "(double chance, two-way moneyline, or half-ball handicap ±0.5/±1.5...). Whole and quarter "
+        "handicap lines are not supported in this release.",
+        "Crown parlay hedges: " + ("enabled (rules confirmed)." if st.crown_parlay_rules_confirmed
+                                   else "disabled until the Crown accumulator rules are confirmed."),
         f"JC combined-odds rounding: {st.jc_odds_rounding}; JC payout cap: {st.jc_payout_cap or 'none'} "
         "(official JC rules not assumed).",
-        "Rebates are counted once, in net profit. 'Actual payment' is display only.",
+        "Rebates are counted once, in net profit. 'Actual payment' is display only. Plans are SIMULATIONS; "
+        "only confirmed settled transactions are recorded as actual.",
     ]
-    return a
