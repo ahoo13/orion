@@ -69,6 +69,14 @@ export interface LedgerRow {
   id: number; date: string; entry_type: "settled" | "manual"; description: string; jc_total_stake: string; jc_rebate: string;
   jc_actual_payment: string; crown_hedge_count: number; crown_total_stake: string;
   crown_rebate: string; final_pnl: string; note: string; details: string; created_at: string;
+  duplicate?: boolean; backup_warning?: string | null;
+}
+
+/** Idempotency key for one confirmed settlement (works on plain-HTTP LAN pages too). */
+export function newSubmissionId(): string {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 export type CrownBetKind = "against_leg1" | "against_leg2" | "parlay";
 export interface CrownBetIn {
@@ -114,7 +122,7 @@ export async function ocrUpload(file: File): Promise<OcrResult> {
   return j as OcrResult;
 }
 
-export interface SystemInfo { version: string; data_dir: string; ledger: string; settings: string; backups: string; lan_mode: boolean }
+export interface SystemInfo { version: string; data_dir: string; ledger: string; settings: string; backups: string; lan_mode: boolean; warnings?: string[] }
 export interface BackupInfo { name: string; bytes: number; modified: string }
 
 export const api = {
@@ -129,7 +137,7 @@ export const api = {
     call<PlanView>("POST", "/api/restage", req),
   ledger: () => call<LedgerRow[]>("GET", "/api/ledger"),
   settlePreview: (r: SettleRequest) => call<SettleResult>("POST", "/api/settle/preview", r),
-  settle: (r: SettleRequest) => call<LedgerRow>("POST", "/api/ledger/settle", r),
+  settle: (r: SettleRequest & { submission_id: string }) => call<LedgerRow>("POST", "/api/ledger/settle", r),
   delLedger: (id: number) => call<unknown>("DELETE", `/api/ledger/${id}`),
 };
 

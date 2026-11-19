@@ -136,8 +136,11 @@ class Backups(Isolated):
         from orion.api import storage
         legacy = Path(self.tmp) / "legacy" / "orion.sqlite"
         legacy.parent.mkdir()
-        with sqlite3.connect(legacy) as con:
-            con.execute("CREATE TABLE t (x)")
+        con = sqlite3.connect(legacy)  # a real M2 ledger with one record (empty sources are not imported)
+        con.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, date TEXT, final_pnl TEXT)")
+        con.execute("INSERT INTO ledger (date, final_pnl) VALUES ('2026-11-18', '1.00')")
+        con.commit()
+        con.close()
         home = Path(self.tmp) / "fresh-home"
         with mock.patch.object(storage, "LEGACY_DB", legacy), \
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(home)}, clear=False), \

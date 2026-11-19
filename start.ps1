@@ -19,3 +19,4 @@ $launchArgs = @("-m", "orion.launch")
 if ($Lan) { $launchArgs += "--lan" }
 if ($NoBrowser) { $launchArgs += "--no-browser" }
 python @launchArgs
+exit $LASTEXITCODE

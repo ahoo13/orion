@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -48,15 +47,92 @@ def backup_dir() -> Path:
     return d
 
 
+def ledger_row_count(path: Path) -> int | None:
+    """Rows in a ledger file opened READ-ONLY; 0 if it has no ledger table; None if unreadable."""
+    try:
+        con = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        has = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger'").fetchone()
+        return int(con.execute("SELECT COUNT(*) FROM ledger").fetchone()[0]) if has else 0
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+
+
+def snapshot_copy(source: Path, dest: Path) -> None:
+    """Consistent snapshot of a (possibly in-use) SQLite file via the online backup API.
+    The source is opened read-only and never modified; the copy is integrity-checked and
+    moved into place atomically."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix="import-", suffix=".sqlite")
+    os.close(fd)
+    try:
+        s = sqlite3.connect(f"file:{Path(source).as_posix()}?mode=ro", uri=True)
+        d = sqlite3.connect(tmp)
+        try:
+            s.backup(d)
+            if d.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("snapshot failed integrity check")
+        finally:
+            d.close()
+            s.close()
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def import_m2_ledger(source: Path, dest: Path | None = None, recover_empty: bool = False) -> dict:
+    """Bring an M2 ledger (inside an old checkout) into the durable data folder.
+
+    * never modifies the source;
+    * never touches a destination that already has records;
+    * an existing EMPTY destination (e.g. created by a V1.0 RC1 first launch) is replaced
+      only when ``recover_empty`` is set, after the empty file itself is backed up.
+    """
+    source = Path(source)
+    dest = Path(dest) if dest else db_path()
+    if not source.exists():
+        return {"status": "no-source", "message": f"No M2 ledger at {source}."}
+    if dest.exists() and source.resolve() == dest.resolve():
+        return {"status": "same-file", "message": "Source and destination are the same file."}
+    n_src = ledger_row_count(source)
+    if n_src is None:
+        return {"status": "source-unreadable", "message": f"Cannot read {source}; nothing changed."}
+    if n_src == 0:
+        return {"status": "source-empty", "message": "The M2 ledger has no records; nothing to import."}
+    if not dest.exists():
+        snapshot_copy(source, dest)
+        return {"status": "migrated", "rows": n_src, "message": f"Imported {n_src} M2 record(s) into {dest}."}
+    n_dest = ledger_row_count(dest)
+    if n_dest is None:
+        return {"status": "dest-unreadable", "message": f"Cannot read {dest}; nothing changed."}
+    if n_dest > 0:
+        return {"status": "dest-populated", "rows": n_dest,
+                "message": f"{dest} already has {n_dest} record(s); it was left unchanged."}
+    if not recover_empty:
+        return {"status": "dest-empty-needs-recovery", "rows": n_src,
+                "message": (f"An EMPTY ledger already exists at {dest}, and the M2 ledger at {source} has "
+                            f"{n_src} record(s). Nothing was changed. To import them run install.ps1 "
+                            "-RecoverM2Ledger (or: python -m orion.migrate --source <path> --recover-empty).")}
+    keep = backup_dir() / f"orion-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-before-recovery.sqlite"
+    snapshot_copy(dest, keep)
+    snapshot_copy(source, dest)
+    return {"status": "recovered", "rows": n_src, "backup": keep.name,
+            "message": f"Imported {n_src} M2 record(s); the previous empty ledger was saved as {keep.name}."}
+
+
 def migrate_legacy_db() -> bool:
-    """Copy an M2 ledger from <checkout>/data into the durable folder once (never overwrites)."""
-    target = db_path()
+    """Startup fallback: import an M2 ledger from this checkout's data/ folder only when no
+    durable ledger exists yet (the installer does this for the SOURCE checkout)."""
     if os.environ.get("ORION_DB") or os.environ.get("ORION_HOME"):
         return False
-    if target.exists() or not LEGACY_DB.exists() or LEGACY_DB.resolve() == target.resolve():
+    if db_path().exists():
         return False
-    shutil.copy2(LEGACY_DB, target)
-    return True
+    return import_m2_ledger(LEGACY_DB)["status"] == "migrated"
 
 
 # ------------------------------------------------------------------ settings

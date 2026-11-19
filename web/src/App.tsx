@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, cents, fracToPct, fromCents, pctToFrac,
+  api, cents, newSubmissionId, fracToPct, fromCents, pctToFrac,
   CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
   PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo, Leg,
 } from "./api";
 import { fingerprint, isFresh } from "./stale";
 import { LatestGate, runLatest } from "./latest";
 import ScreenshotImport, { OcrAssignment } from "./ScreenshotImport";
+import { withMarket } from "./odds";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -47,10 +48,17 @@ function Field(p: { label: string; value: string; onChange: (v: string) => void;
 function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string; marketOptions?: CrownMarket[] }) {
   const markets = p.marketOptions ?? ["double_chance", "moneyline", "handicap"];
   const o = p.odds;
+  const [cleared, setCleared] = useState(false);
+  useEffect(() => { if (o.value.trim()) setCleared(false); }, [o.value]);
   return (
     <label className="field">
       <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}{o.source === "ocr" && <em className="tag actual">from screenshot ✓</em>}</span>
-      <select value={o.market ?? ""} onChange={(e) => p.onChange({ ...o, market: (e.target.value || null) as CrownMarket | null, line: e.target.value === "handicap" ? o.line ?? "" : null })}>
+      <select value={o.market ?? ""} onChange={(e) => {
+        // a price never carries over to a different market (see odds.ts)
+        const r = withMarket(o, (e.target.value || null) as CrownMarket | null);
+        setCleared(r.cleared);
+        p.onChange(r.quote as OddsIn);
+      }}>
         <option value="">— Crown market type —</option>
         {markets.includes("double_chance") && <option value="double_chance">Double chance (e.g. X2)</option>}
         {markets.includes("moneyline") && <option value="moneyline">Two-way moneyline (no draw)</option>}
@@ -68,6 +76,7 @@ function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => vo
           <option value="decimal">Decimal</option>
         </select>
       </div>
+      {cleared && <small className="neg">Price cleared because the market changed — enter the price for the new market.</small>}
       {p.hint && <small>{p.hint}</small>}
     </label>
   );
@@ -306,9 +315,11 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
   const [date, setDate] = useState(today());
   const [desc, setDesc] = useState(`${req.legs.map((l) => l.match || "?").join(" + ")}`);
   const [confirm, setConfirm] = useState(false);
-  const [preview, setPreview] = useState<{ fp: string; res: SettleResult } | null>(null);
+  const [preview, setPreview] = useState<{ fp: string; res: SettleResult; submissionId: string } | null>(null);
   const [err, setErr] = useState("");
   const [saved, setSaved] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [backupWarning, setBackupWarning] = useState("");
 
   const body = (confirmed: boolean): SettleRequest => ({
     date, description: desc, note: "", legs: req.legs, jc_stake: req.jc_stake, crown_bets: bets,
@@ -324,13 +335,20 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
   const doPreview = async () => {
     setErr(""); setPreview(null);
     if (!r1 || !r2) { setErr(r1 === "L" ? "Select leg 2's result, or 'Not settled yet' (leg 1 already lost)." : "Select the final result of both legs."); return; }
-    try { setPreview({ fp: formFp, res: await api.settlePreview(body(false)) }); }
+    // one idempotency key per confirmed preview: retrying a failed/unclear save can never record twice
+    try { setPreview({ fp: formFp, res: await api.settlePreview(body(false)), submissionId: newSubmissionId() }); }
     catch (e) { setErr((e as Error).message); }
   };
   const save = async () => {
-    setErr("");
-    try { await api.settle(body(true)); setSaved("Recorded as an ACTUAL settled transaction."); setPreview(null); onSaved(); }
-    catch (e) { setErr((e as Error).message); }
+    if (!preview || saving) return;
+    setErr(""); setSaving(true);
+    try {
+      const row = await api.settle({ ...body(true), submission_id: preview.submissionId });
+      setSaved(row.duplicate ? "Already recorded earlier — no duplicate was written." : "Recorded as an ACTUAL settled transaction.");
+      setBackupWarning(row.backup_warning ?? "");
+      setPreview(null); onSaved();
+    } catch (e) { setErr(`${(e as Error).message} — you can retry safely; it will not be recorded twice.`); }
+    finally { setSaving(false); }
   };
 
   return (
@@ -391,10 +409,11 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
           {preview.res.details.warnings.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
           <label className="check confirm"><input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
             I confirm these bets were actually placed at these stakes and odds, and the results shown are final.</label>
-          <button className="primary" disabled={!confirm} onClick={save}>Record actual transaction</button>
+          <button className="primary" disabled={!confirm || saving} onClick={save}>{saving ? "Recording…" : "Record actual transaction"}</button>
         </div>
       )}
       {saved && <div className="okmsg">✓ {saved}</div>}
+      {backupWarning && <div className="warn">⚠ {backupWarning}</div>}
     </section>
   );
 }
@@ -420,7 +439,7 @@ function Ledger({ rows, reload }: { rows: LedgerRow[]; reload: () => void }) {
                 <td>{r.description}</td><td>{r.jc_total_stake}</td><td>{r.jc_rebate}</td><td>{r.jc_actual_payment}</td>
                 <td>{r.crown_hedge_count}</td><td>{r.crown_total_stake}</td><td>{r.crown_rebate}</td>
                 <td className={signClass(r.final_pnl)}><b>{r.final_pnl}</b></td>
-                <td><button className="link" onClick={async () => { if (confirm("Delete this record?")) { await api.delLedger(r.id); reload(); } }}>✕</button></td>
+                <td><button className="link" onClick={async () => { if (confirm("Delete this record?")) { try { await api.delLedger(r.id); } catch (e) { alert((e as Error).message); } reload(); } }}>✕</button></td>
               </tr>
             ))}
           </tbody>
@@ -441,6 +460,7 @@ function Backups({ rowsCount }: { rowsCount: number }) {
     <div className="backups">
       <h4>Storage & backups</h4>
       {sys && <p className="hint">Data folder: <code>{sys.data_dir}</code> — ledger, settings and backups are kept here permanently (not in the app folder). {sys.lan_mode ? "Phone access is ON (access key required)." : "Local-only mode."}</p>}
+      {sys?.warnings?.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
       <div className="row-wrap">
         <button className="secondary" onClick={async () => { try { const r = await api.backupNow(); setMsg(`Backup created: ${r.name}`); load(); } catch (e) { setMsg((e as Error).message); } }}>Back up now</button>
         <span className="muted">Automatic: daily on first use, and before every deletion. Last 30 kept.</span>
@@ -507,11 +527,13 @@ export default function App() {
       if (it.target === "jc1" || it.target === "jc2") {
         const i = it.target === "jc1" ? 0 : 1;
         nl[i] = { ...nl[i], jc_odds: it.value, odds_source: "ocr", odds_confirmed: true };
-      } else if (it.target === "q1") a1 = { ...a1, value: it.value, format: it.format, ...ocr };
-      else if (it.target === "q2") a2 = { ...a2, value: it.value, format: it.format, ...ocr };
-      else if (it.target === "u1") w1 = { ...w1, value: it.value, format: it.format, ...ocr };
-      else if (it.target === "q1line") a1 = { ...a1, market: "handicap", line: it.value };
-      else if (it.target === "q2line") a2 = { ...a2, market: "handicap", line: it.value };
+      // defence in depth (ScreenshotImport already blocks these): a Crown price needs the market the
+      // user selected; a handicap line is only accepted into a field whose market IS "handicap".
+      } else if (it.target === "q1" && a1.market) a1 = { ...a1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q2" && a2.market) a2 = { ...a2, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "u1" && w1.market) w1 = { ...w1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q1line" && a1.market === "handicap") a1 = { ...a1, line: it.value };
+      else if (it.target === "q2line" && a2.market === "handicap") a2 = { ...a2, line: it.value };
     }
     setLegs(nl); setQ1(a1); setQ2(a2); setU1(w1);
   };
@@ -538,7 +560,7 @@ export default function App() {
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
-          <ScreenshotImport onApply={applyOcr} />
+          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market }} onApply={applyOcr} />
           <section className="card">
             <div className="row-between">
               <h3>JC two-leg accumulator</h3>

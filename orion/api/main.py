@@ -5,6 +5,7 @@ Start:  python -m uvicorn orion.api.main:app --host 127.0.0.1 --port 8000
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,10 +21,21 @@ from orion import __version__
 from . import ledger, service, storage
 from .schemas import LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
 
+STARTUP_WARNINGS: list[str] = []
+log = logging.getLogger("orion")
+
+
 @asynccontextmanager
 async def _lifespan(_app):
-    storage.migrate_legacy_db()  # one-time copy of an M2 ledger from the checkout
-    storage.daily_backup()
+    """Start even if the automatic backup (or the optional M2 import) fails: the ledger stays
+    readable and the problem is shown in the app instead of preventing it from opening."""
+    STARTUP_WARNINGS.clear()
+    for step, fn in (("M2 ledger import", storage.migrate_legacy_db), ("automatic backup", storage.daily_backup)):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s failed at startup: %s", step, e)
+            STARTUP_WARNINGS.append(f"{step} failed at startup: {e}")
     yield
 
 
@@ -92,7 +104,7 @@ def put_settings(st: SettingsIn):
 def system():
     return {"version": __version__, "data_dir": str(storage.data_dir()), "ledger": str(storage.db_path()),
             "settings": str(storage.settings_path()), "backups": str(storage.backup_dir()),
-            "lan_mode": bool(os.environ.get("ORION_LAN_TOKEN"))}
+            "lan_mode": bool(os.environ.get("ORION_LAN_TOKEN")), "warnings": list(STARTUP_WARNINGS)}
 
 
 @app.get("/api/backups")
@@ -159,7 +171,9 @@ def ledger_settle(req: SettleRequest):
     """Record an ACTUAL settled transaction; all money recomputed server-side."""
     record = service.settle(req)
     try:
-        return ledger.add_settled(record)
+        return ledger.add_settled(record, req.submission_id)
+    except ledger.DuplicateConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ledger.LedgerError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
 
@@ -180,7 +194,11 @@ def ledger_add(entry: LedgerIn):
 
 @app.delete("/api/ledger/{rid}")
 def ledger_delete(rid: int):
-    if not ledger.delete(rid):
+    try:
+        deleted = ledger.delete(rid)
+    except ledger.BackupFailed as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    if not deleted:
         raise HTTPException(status_code=404, detail="not found")
     return {"deleted": rid}
 

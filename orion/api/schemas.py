@@ -93,6 +93,9 @@ class SettleRequest(BaseModel):
     leg2_result: Literal["W", "L", "unsettled"]
     confirm_actual: bool = False
     settings: SettingsIn = SettingsIn()
+    # Idempotency key from the client (one per confirmed preview). Re-sending the same id
+    # returns the already-saved record instead of writing a duplicate.
+    submission_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
 
 
 class LedgerIn(BaseModel):
