@@ -1,0 +1,186 @@
+"""Mandatory hedge-market validation (football, one JC leg vs one Crown bet).
+
+Both sides are translated into their EXACT winning outcome sets over every possible
+final goal margin of the match, then compared:
+
+* JC selection    -> set of margins on which the JC leg WINS
+* Crown hedge     -> settlement on every margin (existing settlement rules, unchanged)
+* A hedge is valid only if, on EVERY margin, the Crown bet is a FULL WIN where the JC
+  leg loses and a FULL LOSS where the JC leg wins (no push, no half result, no overlap).
+
+Orientation comes only from the two team names exactly as the JC ticket lists them
+(team1, team2). Every Crown quote must name the team it is on and carry the handicap sign
+exactly as quoted FOR THAT TEAM. Nothing is inferred from team names' meaning, favourite
+status, listing order on the Crown screen, or the words "home"/"away".
+If no quote satisfies the rule, the result is NO VALID HEDGE and no stake may be computed.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Literal, Optional
+
+from .settlement import HALF_LOSS, HALF_WIN, LOSS, PUSH, WIN, Settlement, settle_handicap
+
+Pick = Literal["team1", "draw", "team2"]
+SIGNED_LINE = re.compile(r"^[+-]\d+(\.(0|00|25|5|50|75))?$|^0(\.0+)?$")
+
+
+class HedgeSpecError(ValueError):
+    """The quote/selection is incomplete or ambiguous (e.g. unsigned line, unknown team)."""
+
+
+@dataclass(frozen=True)
+class Match:
+    team1: str  # exactly as the JC ticket lists them; margin = goals(team1) - goals(team2)
+    team2: str
+
+    def __post_init__(self):
+        a, b = _norm(self.team1), _norm(self.team2)
+        if not a or not b:
+            raise HedgeSpecError("both team names are required (as listed on the JC ticket)")
+        if a == b:
+            raise HedgeSpecError("the two team names must differ")
+
+    def side_of(self, team: Optional[str], what: str) -> int:
+        """+1 for team1, -1 for team2. Exact (whitespace/case-insensitive) name match only."""
+        t = _norm(team or "")
+        if not t:
+            raise HedgeSpecError(f"{what}: state which team the Crown bet is on")
+        if t == _norm(self.team1):
+            return 1
+        if t == _norm(self.team2):
+            return -1
+        raise HedgeSpecError(f"{what}: team '{team}' is not one of this match's teams "
+                             f"('{self.team1}' / '{self.team2}')")
+
+    def describe(self, m: int, bound: int) -> str:
+        if m == 0:
+            return "draw"
+        who = self.team1 if m > 0 else self.team2
+        n = abs(m)
+        more = " or more" if n == bound else ""
+        return f"{who} wins by {n}{more}"
+
+
+@dataclass(frozen=True)
+class JcSelection:
+    pick: Pick                     # result picked on the JC ticket
+    market: Literal["1x2", "handicap"] = "1x2"
+    line: Optional[str] = None     # JC 让球 line applied to team1 (whole number, e.g. "-1")
+
+    def jc_line(self) -> int:
+        if self.market == "1x2":
+            return 0
+        raw = str(self.line or "").strip()
+        try:
+            v = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            raise HedgeSpecError("JC handicap line must be a signed whole number such as -1 or +1") from None
+        if v != v.to_integral_value() or raw[0] not in "+-0":
+            raise HedgeSpecError("JC handicap line must be a signed whole number such as -1 or +1")
+        return int(v)
+
+    def wins(self, margin: int) -> bool:
+        adj = margin + self.jc_line()
+        return {"team1": adj > 0, "draw": adj == 0, "team2": adj < 0}[self.pick]
+
+
+@dataclass(frozen=True)
+class CrownQuote:
+    market: Literal["double_chance", "handicap", "moneyline"]
+    team: Optional[str] = None     # handicap / moneyline: the team the bet is ON; double chance: "<team> or draw"
+    line: Optional[str] = None     # handicap: line AS QUOTED for that team, with its sign
+    dc_kind: Optional[Literal["team_or_draw", "either_team"]] = None
+
+    def settle(self, match: Match, margin: int, what: str) -> Settlement:
+        if self.market == "handicap":
+            side = match.side_of(self.team, what)
+            raw = (self.line or "").strip()
+            if not raw:
+                raise HedgeSpecError(f"{what}: enter the handicap line as quoted for {self.team}")
+            if not SIGNED_LINE.match(raw):
+                raise HedgeSpecError(f"{what}: handicap line '{raw}' must carry its quoted sign (e.g. +0.5 or -0.5)")
+            return settle_handicap(Decimal(raw), side * margin)
+        if self.market == "moneyline":
+            # football 1X2 "win" on one team: wins only if that team wins; a draw loses
+            side = match.side_of(self.team, what)
+            return WIN if side * margin > 0 else LOSS
+        if self.market == "double_chance":
+            if self.dc_kind == "either_team":
+                return WIN if margin != 0 else LOSS
+            if self.dc_kind == "team_or_draw":
+                side = match.side_of(self.team, what)
+                return WIN if side * margin >= 0 else LOSS
+            raise HedgeSpecError(f"{what}: double chance must be '<team> or draw' or 'either team (no draw)'")
+        raise HedgeSpecError(f"{what}: unknown Crown market '{self.market}'")
+
+
+@dataclass
+class HedgeCheck:
+    valid: bool
+    jc_wins_on: list[str]
+    hedge_must_win_on: list[str]
+    hedge_wins_on: list[str]
+    failures: list[str] = field(default_factory=list)
+    verdict: str = ""
+
+    def to_dict(self):
+        return {"valid": self.valid, "verdict": self.verdict, "jc_wins_on": self.jc_wins_on,
+                "hedge_must_win_on": self.hedge_must_win_on, "hedge_wins_on": self.hedge_wins_on,
+                "failures": self.failures}
+
+
+_STATUS = {WIN: "WINS", LOSS: "LOSES", PUSH: "PUSHES (stake refunded)",
+           HALF_WIN: "HALF-WINS", HALF_LOSS: "HALF-LOSES"}
+
+
+def _norm(s: str) -> str:
+    return " ".join(s.split()).casefold()
+
+
+def _bound(sel: JcSelection, quote: CrownQuote) -> int:
+    lines = [abs(sel.jc_line())]
+    try:
+        lines.append(int(abs(Decimal((quote.line or "0").strip() or "0"))) + 1)
+    except (InvalidOperation, ValueError):
+        pass
+    return max(lines) + 3
+
+
+def check_hedge(match: Match, sel: JcSelection, quote: CrownQuote, mode: str = "against",
+                what: str = "Crown hedge") -> HedgeCheck:
+    """mode="against": the Crown bet must win exactly when the JC selection loses (hedge).
+    mode="same": the Crown bet must win exactly when the JC selection wins (e.g. the leg-1
+    part of a Crown parlay)."""
+    bound = _bound(sel, quote)
+    margins = range(-bound, bound + 1)
+    jc_wins, must_win, hedge_wins, failures = [], [], [], []
+    for m in margins:
+        label = match.describe(m, bound)
+        jc_win = sel.wins(m)
+        s = quote.settle(match, m, what)
+        needed = (not jc_win) if mode == "against" else jc_win
+        if jc_win:
+            jc_wins.append(label)
+        if needed:
+            must_win.append(label)
+        if s == WIN:
+            hedge_wins.append(label)
+        expected = WIN if needed else LOSS
+        if s != expected:
+            jc_txt = "the JC selection WINS" if jc_win else "the JC selection LOSES"
+            failures.append(f"{label}: {jc_txt}, but the Crown bet {_STATUS.get(s, 'settles partially')} "
+                            f"(must {'WIN' if needed else 'LOSE'} in full)")
+    valid = not failures
+    verdict = ("VALID HEDGE: the Crown bet wins exactly on the outcomes where the JC selection loses."
+               if valid and mode == "against" else
+               "VALID: the Crown bet wins exactly when the JC selection wins." if valid else
+               "NO VALID HEDGE: the Crown bet's settlement does not match the required outcomes. "
+               "No stake is calculated.")
+    return HedgeCheck(valid, _compress(jc_wins), _compress(must_win), _compress(hedge_wins), failures, verdict)
+
+
+def _compress(labels: list[str]) -> list[str]:
+    return labels  # every outcome listed explicitly (no ranges hide a draw)

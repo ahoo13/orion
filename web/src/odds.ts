@@ -4,6 +4,7 @@ export type Market = "double_chance" | "moneyline" | "handicap";
 export interface Quote {
   value: string; format: "decimal" | "hk"; source?: "manual" | "ocr" | "import";
   confirmed?: boolean; market?: Market | null; line?: string | null;
+  team?: string | null; dc_kind?: "team_or_draw" | "either_team" | null;
 }
 
 export const MARKET_LABEL: Record<Market, string> = {
@@ -26,7 +27,21 @@ export function withMarket(q: Quote, market: Market | null): { quote: Quote; cle
     ...q,
     market,
     line: market === "handicap" ? "" : null,
+    dc_kind: market === "double_chance" ? q.dc_kind ?? null : null,
     ...(clear ? { value: "", source: "manual", confirmed: false } : {}),
   };
   return { quote, cleared: clear };
+}
+
+/**
+ * Change WHICH side a quote is on (team, double-chance kind, or handicap line/sign). A price is
+ * quoted for one exact side, so an existing price is cleared (and any OCR confirmation dropped)
+ * when a previously chosen side changes.
+ */
+export function withSide(q: Quote, patch: Pick<Quote, "team" | "dc_kind" | "line">): { quote: Quote; cleared: boolean } {
+  const keys = Object.keys(patch) as ("team" | "dc_kind" | "line")[];
+  const changed = keys.some((k) => (q[k] ?? "") !== (patch[k] ?? ""));
+  const hadSide = keys.some((k) => (q[k] ?? "") !== "");
+  const clear = changed && hadSide && q.value.trim() !== "";
+  return { quote: { ...q, ...patch, ...(clear ? { value: "", source: "manual", confirmed: false } : {}) }, cleared: clear };
 }

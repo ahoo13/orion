@@ -10,15 +10,21 @@ except ImportError:  # pragma: no cover
     TestClient = None
 
 REQ = {
-    "legs": [{"match": "Team A v Team B", "selection": "A win", "jc_odds": "1.80"},
-             {"match": "Team C v Team D", "selection": "C win", "jc_odds": "1.90"}],
+    # Hedge validation (mandatory since cc/hedge-validation): teams as on the JC ticket + exact pick,
+    # and every Crown quote names the team it is on.
+    "legs": [{"match": "Team A v Team B", "selection": "A win", "jc_odds": "1.80",
+              "team1": "Team A", "team2": "Team B", "jc_pick": "team1"},
+             {"match": "Team C v Team D", "selection": "C win", "jc_odds": "1.90",
+              "team1": "Team C", "team2": "Team D", "jc_pick": "team1"}],
     "jc_stake": "1000",
     # Crown market type is a required input since the M2 release fixes (binary markets only).
-    "crown_against_leg1": {"value": "0.95", "format": "hk", "market": "double_chance"},
-    "crown_against_leg2": {"value": "0.90", "format": "hk", "market": "double_chance"},
-    "crown_leg1_win": {"value": "0.90", "format": "hk", "market": "moneyline"},
+    "crown_against_leg1": {"value": "0.95", "format": "hk", "market": "double_chance",
+                           "dc_kind": "team_or_draw", "team": "Team B"},
+    "crown_against_leg2": {"value": "0.90", "format": "hk", "market": "double_chance",
+                           "dc_kind": "team_or_draw", "team": "Team D"},
+    "crown_leg1_win": {"value": "0.90", "format": "hk", "market": "moneyline", "team": "Team A"},
 }
-ACTUAL_100 = {"value": "1.00", "format": "hk", "market": "double_chance"}
+ACTUAL_100 = {"value": "1.00", "format": "hk", "market": "double_chance", "dc_kind": "team_or_draw", "team": "Team D"}
 
 
 @unittest.skipIf(TestClient is None, "fastapi not installed")

@@ -1,7 +1,7 @@
 // Run: node --experimental-strip-types --test web/tests/rc2.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { withMarket } from "../src/odds.ts";
+import { withMarket, withSide } from "../src/odds.ts";
 import { applicable, rowBlocker } from "../src/ocrLogic.ts";
 
 const dc = { value: "0.95", format: "hk" as const, source: "ocr" as const, confirmed: true, market: "double_chance" as const, line: null };
@@ -63,4 +63,20 @@ test("Apply is bound to the latest upload: image and result must both belong to 
   assert.deepEqual(applicable(cands, rows, m, 2, 2, 2, true), []);    // still reading
   assert.deepEqual(applicable(cands, rows, m, null, 2, 2, false), []); // image not loaded yet
   assert.deepEqual(applicable(cands, { 1: { ...rows[1], checked: false } }, m, 2, 2, 2, false), []);
+});
+
+test("changing the Crown side (team, double chance or line sign) clears an old price", () => {
+  const q = { value: "0.95", format: "hk" as const, market: "handicap" as const, team: "Real Salt Lake", line: "+0.5", source: "ocr" as const, confirmed: true };
+  for (const patch of [{ team: "Seattle Sounders" }, { line: "-0.5" }]) {
+    const r = withSide(q, patch);
+    assert.equal(r.cleared, true);
+    assert.equal(r.quote.value, "");
+    assert.equal(r.quote.confirmed, false);
+  }
+  const same = withSide(q, { team: "Real Salt Lake" });
+  assert.equal(same.cleared, false);
+  assert.equal(same.quote.value, "0.95");
+  // first time a side is chosen for a manually typed price: kept
+  const first = withSide({ value: "0.95", format: "hk", market: "double_chance", team: null, dc_kind: null }, { dc_kind: "team_or_draw", team: "Real Salt Lake" });
+  assert.equal(first.cleared, false);
 });

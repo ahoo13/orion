@@ -12,6 +12,7 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, localcontext
 from typing import Optional
 
 from orion.engine.config import CROWN, JC, BookConfig
+from orion.engine.hedge_check import CrownQuote, HedgeCheck, HedgeSpecError, JcSelection, Match, check_hedge
 from orion.engine.markets import WIN_LOSE, accumulator, selection_map, single
 from orion.engine.money import ENGINE_PREC, ZERO, D, money
 from orion.engine.odds import OddsFormat, to_decimal_odds
@@ -19,7 +20,7 @@ from orion.engine.optimizer import BudgetError, optimize
 from orion.engine.portfolio import Bet, Outcome, Report, ScenarioSpace, evaluate
 from orion.engine.rebate import Eligibility, RebatePolicy, Timing
 
-from .schemas import OddsIn, PlanRequest, RebateIn, RestageRequest, SettingsIn, SettleRequest
+from .schemas import LegIn, OddsIn, PlanRequest, RebateIn, RestageRequest, SettingsIn, SettleRequest
 
 SPACE = ScenarioSpace.of(WIN_LOSE, WIN_LOSE)
 ALL = SPACE.labels()  # ["W|W", "W|L", "L|W", "L|L"]
@@ -286,10 +287,39 @@ def render(name: str, bets: list[Bet], stakes: dict[str, Decimal], books, report
 
 # -------------------------------------------------------------------- plans
 
+def hedge_check(leg: LegIn, quote: Optional[OddsIn], what: str, mode: str = "against") -> HedgeCheck:
+    """Exact outcome-set comparison of a JC leg and a Crown quote (see engine.hedge_check)."""
+    if quote is None:
+        raise InputError(f"{what}: no Crown quote")
+    if quote.market is None:
+        raise InputError(f"{what}: select the Crown market type")
+    if leg.jc_pick is None:
+        raise InputError(f"NO VALID HEDGE - {what}: select the exact JC pick for this leg "
+                         "(team 1 win / draw / team 2 win) so the hedge can be checked.")
+    try:
+        match = Match(leg.team1, leg.team2)
+        sel = JcSelection(leg.jc_pick, leg.jc_market, leg.jc_line)
+        q = CrownQuote(quote.market, quote.team, quote.line, quote.dc_kind)
+        return check_hedge(match, sel, q, mode=mode, what=what)
+    except HedgeSpecError as e:
+        raise InputError(f"NO VALID HEDGE - {e}") from e
+
+
+def require_valid_hedge(leg: LegIn, quote: Optional[OddsIn], what: str, mode: str = "against") -> None:
+    """Mandatory gate before ANY stake is calculated or recorded for a Crown bet."""
+    r = hedge_check(leg, quote, what, mode)
+    if not r.valid:
+        more = f" (+{len(r.failures) - 3} more)" if len(r.failures) > 3 else ""
+        raise InputError(f"NO VALID HEDGE - {what}: " + "; ".join(r.failures[:3]) + more +
+                         ". No stake is calculated.")
+
+
 def _hedges(req: PlanRequest, books):
     cb = books[CROWN]
     q1 = _crown_odds(req.crown_against_leg1, "Crown odds against leg 1")
     q2 = _crown_odds(req.crown_against_leg2, "Crown odds against leg 2")
+    require_valid_hedge(req.legs[0], req.crown_against_leg1, "Crown hedge against leg 1")
+    require_valid_hedge(req.legs[1], req.crown_against_leg2, "Crown hedge against leg 2")
     h1 = single("Crown H1: against leg 1", cb, q1, SPACE, 0, LEG_FAILS)
     return cb, q1, q2, h1
 
@@ -312,6 +342,7 @@ def plan_all(req: PlanRequest) -> dict:
     if _parlay_requested(req.crown_leg1_win):
         if req.settings.crown_parlay_rules_confirmed:
             u1 = _crown_odds(req.crown_leg1_win, "Crown odds for leg 1 win")
+            require_valid_hedge(req.legs[0], req.crown_leg1_win, "Crown parlay leg 1 (must match the JC pick)", "same")
             im_bets.append(accumulator("Crown H3: parlay leg1 W + leg2 L", cb,
                                        [(0, u1, LEG_WINS), (1, q2, LEG_FAILS)], SPACE))
         else:
@@ -383,6 +414,7 @@ def restage(req: RestageRequest) -> dict:
         raise InputError("Leg 1 won: enter the ACTUAL current Crown odds against leg 2. "
                          "Projected odds are never reused for the second hedge.")
     q2a = _crown_odds(req.actual_crown_against_leg2, "Actual Crown odds against leg 2")
+    require_valid_hedge(req.legs[1], req.actual_crown_against_leg2, "Actual Crown hedge against leg 2")
     branch = [l for l in ALL if l.startswith("W")]
     h2 = single("Crown H2: against leg 2 (actual odds)", cb, q2a, SPACE, 1, LEG_FAILS, placed_in=branch)
     res = _optimize([acc, h1, h2], branch, books)
@@ -437,10 +469,13 @@ def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
                 raise InputError(PARLAY_DISABLED)
             u1 = _crown_odds(cbet.parlay_leg1_win_odds, f"Crown bet {i} leg 1 win odds")
             q2 = _crown_odds(cbet.odds, f"Crown bet {i} odds against leg 2")
+            require_valid_hedge(req.legs[0], cbet.parlay_leg1_win_odds, f"Crown bet {i} parlay leg 1", "same")
+            require_valid_hedge(req.legs[1], cbet.odds, f"Crown bet {i} parlay leg 2")
             b = accumulator(name, cb, [(0, u1, LEG_WINS), (1, q2, LEG_FAILS)], SPACE, stake=st)
         else:
             q = _crown_odds(cbet.odds, f"Crown bet {i} odds")
             leg = 0 if cbet.kind == "against_leg1" else 1
+            require_valid_hedge(req.legs[leg], cbet.odds, f"Crown bet {i} (against leg {leg + 1})")
             b = single(name, cb, q, SPACE, leg, LEG_FAILS, stake=st)
         bets.append(b)
         stakes[name] = st

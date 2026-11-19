@@ -114,6 +114,11 @@ table.mini tr.sep td { border-top: 2px solid var(--line); }
 .ocr-box.bad b { background: var(--neg); }
 .ocr-table td { vertical-align: top; white-space: normal; }
 .ocr-table select, .ocr-table input.small { min-width: 110px; padding: 6px 8px; }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.hedge { font-size: 12.5px; padding: 6px 8px; border-radius: 6px; margin-top: 4px; }
+.hedge.ok { background: var(--act-bg); color: var(--act); }
+.hedge.bad { background: color-mix(in srgb, var(--neg) 12%, transparent); color: var(--neg); }
+.hedge ul { margin: 4px 0 0; padding-left: 16px; }
 footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 20px; }
 @media (max-width: 600px) {
   .app { padding: 0 12px 30px; }
