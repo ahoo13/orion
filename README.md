@@ -7,12 +7,15 @@ are entered manually (or, from M3, read from screenshots and confirmed by the us
 
 Status: **M0 + M1 (quantitative engine)** — v0.1.0. No web UI yet (M2).
 
-## Quick start (MVP web app)
+## Quick start (V1.0 local app) — 中文说明见 [QUICKSTART.zh-CN.md](QUICKSTART.zh-CN.md)
 
+Install once (no admin rights; copies to `%LOCALAPPDATA%\ORION\app`, adds Desktop/Start-menu shortcuts):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\start.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithOcr
 ```
-Then open http://127.0.0.1:8000 (add `-Lan` to open it from a phone on the same Wi-Fi).
+Then double-click **ORION** (this PC only, http://127.0.0.1:8000) or **ORION (phone access)**
+(prints a phone link with a one-time access key). Data lives in `%LOCALAPPDATA%\ORION`.
+From a checkout without installing: `.\ORION.cmd` / `.\ORION-LAN.cmd`.
 `?example=1` loads test odds and calculates immediately.
 
 Tests (engine + API + end-to-end):

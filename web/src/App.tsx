@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, cents, fracToPct, fromCents, pctToFrac,
+  api, cents, newSubmissionId, fracToPct, fromCents, pctToFrac,
   CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
-  PlanView, SettleRequest, SettleResult, Settings,
+  PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo, Leg,
 } from "./api";
 import { fingerprint, isFresh } from "./stale";
 import { LatestGate, runLatest } from "./latest";
+import ScreenshotImport, { OcrAssignment } from "./ScreenshotImport";
+import { withMarket } from "./odds";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -46,10 +48,17 @@ function Field(p: { label: string; value: string; onChange: (v: string) => void;
 function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string; marketOptions?: CrownMarket[] }) {
   const markets = p.marketOptions ?? ["double_chance", "moneyline", "handicap"];
   const o = p.odds;
+  const [cleared, setCleared] = useState(false);
+  useEffect(() => { if (o.value.trim()) setCleared(false); }, [o.value]);
   return (
     <label className="field">
-      <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}</span>
-      <select value={o.market ?? ""} onChange={(e) => p.onChange({ ...o, market: (e.target.value || null) as CrownMarket | null, line: e.target.value === "handicap" ? o.line ?? "" : null })}>
+      <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}{o.source === "ocr" && <em className="tag actual">from screenshot ✓</em>}</span>
+      <select value={o.market ?? ""} onChange={(e) => {
+        // a price never carries over to a different market (see odds.ts)
+        const r = withMarket(o, (e.target.value || null) as CrownMarket | null);
+        setCleared(r.cleared);
+        p.onChange(r.quote as OddsIn);
+      }}>
         <option value="">— Crown market type —</option>
         {markets.includes("double_chance") && <option value="double_chance">Double chance (e.g. X2)</option>}
         {markets.includes("moneyline") && <option value="moneyline">Two-way moneyline (no draw)</option>}
@@ -67,6 +76,7 @@ function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => vo
           <option value="decimal">Decimal</option>
         </select>
       </div>
+      {cleared && <small className="neg">Price cleared because the market changed — enter the price for the new market.</small>}
       {p.hint && <small>{p.hint}</small>}
     </label>
   );
@@ -185,6 +195,24 @@ function SettingsPanel({ st, set }: { st: Settings; set: (s: Settings) => void }
         <label className="check"><input type="checkbox" checked={st.prefer_crown_ending_3} onChange={(e) => upd({ prefer_crown_ending_3: e.target.checked })} /> Prefer stakes ending in 3 (only when it costs no profit)</label>
         <label className="check"><input type="checkbox" checked={st.crown_parlay_rules_confirmed} onChange={(e) => upd({ crown_parlay_rules_confirmed: e.target.checked })} /> Crown parlay rebate/settlement rules confirmed (enables parlay hedge)</label>
       </fieldset>
+      <SaveDefaults st={st} />
+    </div>
+  );
+}
+
+function SaveDefaults({ st }: { st: Settings }) {
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  useEffect(() => { setMsg(""); }, [fingerprint(st)]);
+  return (
+    <div className="save-defaults">
+      <button className="secondary" onClick={async () => {
+        setErr(""); setMsg("");
+        try { await api.saveSettings(st); setMsg("Saved. These settings load automatically next time."); }
+        catch (e) { setErr((e as Error).message); }
+      }}>Save as my default settings</button>
+      {msg && <span className="okmsg inline">✓ {msg}</span>}
+      {err && <div className="error">{err}</div>}
     </div>
   );
 }
@@ -269,17 +297,33 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
   const [source, setSource] = useState<PlanKey>("staged");
   const [bets, setBets] = useState<CrownBetIn[]>(() => prefillBets(plans.staged, req, actualH2));
   const [r1, setR1] = useState<"" | "W" | "L">("");
-  const [r2, setR2] = useState<"" | "W" | "L">("");
+  const [r2, setR2] = useState<"" | "W" | "L" | "unsettled">("");
+  const [removedNote, setRemovedNote] = useState("");
+  // Leg 1 lost: the JC ticket is already lost. A staged second hedge cannot exist, and leg 2 may
+  // be left unsettled (early settlement) - its result is never invented.
+  const chooseR1 = (v: "" | "W" | "L") => {
+    setR1(v);
+    if (v !== "L" && r2 === "unsettled") setR2("");
+    if (v === "L") {
+      const staged = bets.filter((b) => b.placed_after_leg1);
+      if (staged.length) {
+        setBets(bets.filter((b) => !b.placed_after_leg1));
+        setRemovedNote(`Removed ${staged.length} second hedge(s) marked "placed after leg 1" — no second hedge is placed when leg 1 loses.`);
+      }
+    } else setRemovedNote("");
+  };
   const [date, setDate] = useState(today());
   const [desc, setDesc] = useState(`${req.legs.map((l) => l.match || "?").join(" + ")}`);
   const [confirm, setConfirm] = useState(false);
-  const [preview, setPreview] = useState<{ fp: string; res: SettleResult } | null>(null);
+  const [preview, setPreview] = useState<{ fp: string; res: SettleResult; submissionId: string } | null>(null);
   const [err, setErr] = useState("");
   const [saved, setSaved] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [backupWarning, setBackupWarning] = useState("");
 
   const body = (confirmed: boolean): SettleRequest => ({
     date, description: desc, note: "", legs: req.legs, jc_stake: req.jc_stake, crown_bets: bets,
-    leg1_result: r1 as "W" | "L", leg2_result: r2 as "W" | "L", confirm_actual: confirmed, settings: req.settings,
+    leg1_result: r1 as "W" | "L", leg2_result: r2 as "W" | "L" | "unsettled", confirm_actual: confirmed, settings: req.settings,
   });
   const formFp = fingerprint(body(false));
   const fresh = preview !== null && preview.fp === formFp;
@@ -290,14 +334,21 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
 
   const doPreview = async () => {
     setErr(""); setPreview(null);
-    if (!r1 || !r2) { setErr("Select the final result of both legs."); return; }
-    try { setPreview({ fp: formFp, res: await api.settlePreview(body(false)) }); }
+    if (!r1 || !r2) { setErr(r1 === "L" ? "Select leg 2's result, or 'Not settled yet' (leg 1 already lost)." : "Select the final result of both legs."); return; }
+    // one idempotency key per confirmed preview: retrying a failed/unclear save can never record twice
+    try { setPreview({ fp: formFp, res: await api.settlePreview(body(false)), submissionId: newSubmissionId() }); }
     catch (e) { setErr((e as Error).message); }
   };
   const save = async () => {
-    setErr("");
-    try { await api.settle(body(true)); setSaved("Recorded as an ACTUAL settled transaction."); setPreview(null); onSaved(); }
-    catch (e) { setErr((e as Error).message); }
+    if (!preview || saving) return;
+    setErr(""); setSaving(true);
+    try {
+      const row = await api.settle({ ...body(true), submission_id: preview.submissionId });
+      setSaved(row.duplicate ? "Already recorded earlier — no duplicate was written." : "Recorded as an ACTUAL settled transaction.");
+      setBackupWarning(row.backup_warning ?? "");
+      setPreview(null); onSaved();
+    } catch (e) { setErr(`${(e as Error).message} — you can retry safely; it will not be recorded twice.`); }
+    finally { setSaving(false); }
   };
 
   return (
@@ -330,11 +381,18 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
       <button className="link" onClick={() => setBets([...bets, { kind: "against_leg1", stake: "", odds: { ...EMPTY_ODDS }, placed_after_leg1: false }])}>+ Add Crown bet</button>
       <div className="grid three" style={{ marginTop: 12 }}>
         <label className="field"><span>Leg 1 FINAL result</span>
-          <select value={r1} onChange={(e) => setR1(e.target.value as "" | "W" | "L")}><option value="">— select —</option><option value="W">JC leg 1 won</option><option value="L">JC leg 1 lost</option></select></label>
-        <label className="field"><span>Leg 2 FINAL result</span>
-          <select value={r2} onChange={(e) => setR2(e.target.value as "" | "W" | "L")}><option value="">— select —</option><option value="W">JC leg 2 won</option><option value="L">JC leg 2 lost</option></select></label>
+          <select value={r1} onChange={(e) => chooseR1(e.target.value as "" | "W" | "L")}><option value="">— select —</option><option value="W">JC leg 1 won</option><option value="L">JC leg 1 lost</option></select></label>
+        <label className="field"><span>Leg 2 result</span>
+          <select value={r2} onChange={(e) => setR2(e.target.value as "" | "W" | "L" | "unsettled")}>
+            <option value="">— select —</option>
+            {r1 === "L" && <option value="unsettled">Not settled yet — not needed (leg 1 lost)</option>}
+            <option value="W">JC leg 2 won</option><option value="L">JC leg 2 lost</option>
+          </select>
+          {r1 === "W" && <small>Leg 1 won: the ticket is live until leg 2 settles.</small>}
+        </label>
         <Field label="Date" mode="text" value={date} onChange={setDate} />
       </div>
+      {removedNote && <div className="warn">ⓘ {removedNote}</div>}
       <Field label="Description" mode="text" value={desc} onChange={setDesc} />
       <button onClick={doPreview}>Calculate actual result</button>
       {err && <div className="error">{err}</div>}
@@ -342,7 +400,7 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
       {preview && fresh && (
         <div className="preview">
           <div className="stats">
-            <Stat label="Outcome" value={preview.res.scenario} />
+            <Stat label="Outcome" value={preview.res.early_settlement ? "Leg 1 lost — final (leg 2 not needed)" : preview.res.scenario} />
             <Stat label="JC payout / rebate" value={`${preview.res.jc_payout} / ${preview.res.jc_rebate}`} />
             <Stat label="Crown stake / payout" value={`${preview.res.crown_total_stake} / ${preview.res.crown_payout}`} />
             <Stat label="Crown rebate" value={preview.res.crown_rebate} />
@@ -350,11 +408,12 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
           </div>
           {preview.res.details.warnings.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
           <label className="check confirm"><input type="checkbox" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />
-            I confirm these bets were actually placed at these stakes and odds, and both results are final.</label>
-          <button className="primary" disabled={!confirm} onClick={save}>Record actual transaction</button>
+            I confirm these bets were actually placed at these stakes and odds, and the results shown are final.</label>
+          <button className="primary" disabled={!confirm || saving} onClick={save}>{saving ? "Recording…" : "Record actual transaction"}</button>
         </div>
       )}
       {saved && <div className="okmsg">✓ {saved}</div>}
+      {backupWarning && <div className="warn">⚠ {backupWarning}</div>}
     </section>
   );
 }
@@ -380,13 +439,38 @@ function Ledger({ rows, reload }: { rows: LedgerRow[]; reload: () => void }) {
                 <td>{r.description}</td><td>{r.jc_total_stake}</td><td>{r.jc_rebate}</td><td>{r.jc_actual_payment}</td>
                 <td>{r.crown_hedge_count}</td><td>{r.crown_total_stake}</td><td>{r.crown_rebate}</td>
                 <td className={signClass(r.final_pnl)}><b>{r.final_pnl}</b></td>
-                <td><button className="link" onClick={async () => { if (confirm("Delete this record?")) { await api.delLedger(r.id); reload(); } }}>✕</button></td>
+                <td><button className="link" onClick={async () => { if (confirm("Delete this record?")) { try { await api.delLedger(r.id); } catch (e) { alert((e as Error).message); } reload(); } }}>✕</button></td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <Backups rowsCount={rows.length} />
     </section>
+  );
+}
+
+function Backups({ rowsCount }: { rowsCount: number }) {
+  const [sys, setSys] = useState<SystemInfo | null>(null);
+  const [list, setList] = useState<BackupInfo[]>([]);
+  const [msg, setMsg] = useState("");
+  const load = () => { api.system().then(setSys).catch(() => {}); api.backups().then(setList).catch(() => {}); };
+  useEffect(load, [rowsCount]);
+  return (
+    <div className="backups">
+      <h4>Storage & backups</h4>
+      {sys && <p className="hint">Data folder: <code>{sys.data_dir}</code> — ledger, settings and backups are kept here permanently (not in the app folder). {sys.lan_mode ? "Phone access is ON (access key required)." : "Local-only mode."}</p>}
+      {sys?.warnings?.map((w) => <div key={w} className="warn">⚠ {w}</div>)}
+      <div className="row-wrap">
+        <button className="secondary" onClick={async () => { try { const r = await api.backupNow(); setMsg(`Backup created: ${r.name}`); load(); } catch (e) { setMsg((e as Error).message); } }}>Back up now</button>
+        <span className="muted">Automatic: daily on first use, and before every deletion. Last 30 kept.</span>
+      </div>
+      {msg && <div className="okmsg">{msg}</div>}
+      <ul className="backup-list">
+        {list.slice(0, 8).map((b) => <li key={b.name}><a href={`/api/backups/${encodeURIComponent(b.name)}`}>{b.name}</a> <span className="muted">{b.modified} · {(b.bytes / 1024).toFixed(0)} KB</span></li>)}
+        {list.length === 0 && <li className="muted">No backups yet.</li>}
+      </ul>
+    </div>
   );
 }
 
@@ -395,7 +479,7 @@ export default function App() {
   const [view, setView] = useState<"calc" | "ledger">("calc");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [legs, setLegs] = useState([
+  const [legs, setLegs] = useState<Leg[]>([
     { match: "", selection: "", jc_odds: "" },
     { match: "", selection: "", jc_odds: "" },
   ]);
@@ -411,7 +495,7 @@ export default function App() {
   const [rows, setRows] = useState<LedgerRow[]>([]);
 
   const reload = () => api.ledger().then(setRows).catch(() => {});
-  useEffect(() => { api.defaults().then(setSettings).catch((e) => setErr(String(e))); reload(); }, []);
+  useEffect(() => { api.settings().then(setSettings).catch((e) => setErr(String(e))); reload(); }, []);
 
   const currentReq = (): PlanRequest | null => settings && ({
     legs, jc_stake: stake, crown_against_leg1: q1, crown_against_leg2: q2,
@@ -432,6 +516,26 @@ export default function App() {
       setRes({ fp: fingerprint(req), req, data }); setTab(data.recommended);
     } catch (e) { setErr((e as Error).message); setRes(null); }
     finally { setBusy(false); }
+  };
+
+  // Only values the user assigned AND ticked arrive here; they are sent as source "ocr", confirmed.
+  const applyOcr = (items: OcrAssignment[]) => {
+    const nl = legs.map((l) => ({ ...l }));
+    let a1 = { ...q1 }, a2 = { ...q2 }, w1 = { ...u1 };
+    const ocr = { source: "ocr" as const, confirmed: true };
+    for (const it of items) {
+      if (it.target === "jc1" || it.target === "jc2") {
+        const i = it.target === "jc1" ? 0 : 1;
+        nl[i] = { ...nl[i], jc_odds: it.value, odds_source: "ocr", odds_confirmed: true };
+      // defence in depth (ScreenshotImport already blocks these): a Crown price needs the market the
+      // user selected; a handicap line is only accepted into a field whose market IS "handicap".
+      } else if (it.target === "q1" && a1.market) a1 = { ...a1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q2" && a2.market) a2 = { ...a2, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "u1" && w1.market) w1 = { ...w1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q1line" && a1.market === "handicap") a1 = { ...a1, line: it.value };
+      else if (it.target === "q2line" && a2.market === "handicap") a2 = { ...a2, line: it.value };
+    }
+    setLegs(nl); setQ1(a1); setQ2(a2); setU1(w1);
   };
 
   const loadExample = () => {
@@ -456,6 +560,7 @@ export default function App() {
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
+          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market }} onApply={applyOcr} />
           <section className="card">
             <div className="row-between">
               <h3>JC two-leg accumulator</h3>
@@ -536,7 +641,7 @@ export default function App() {
           )}
         </main>
       )}
-      <footer>Analysis only · manual odds · no bets are placed · OCR input arrives in M3</footer>
+      <footer>Analysis only · no bets are placed · no guaranteed or risk-free profit · OCR values must be confirmed by you</footer>
     </div>
   );
 }

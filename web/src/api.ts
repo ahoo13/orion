@@ -26,7 +26,10 @@ export interface Settings {
   jc_odds_rounding: "none" | "round2" | "floor2";
   jc_payout_cap: string | null;
 }
-export interface Leg { match: string; selection: string; jc_odds: string }
+export interface Leg {
+  match: string; selection: string; jc_odds: string;
+  odds_source?: "manual" | "ocr" | "import"; odds_confirmed?: boolean;
+}
 export interface PlanRequest {
   legs: Leg[];
   jc_stake: string;
@@ -66,6 +69,14 @@ export interface LedgerRow {
   id: number; date: string; entry_type: "settled" | "manual"; description: string; jc_total_stake: string; jc_rebate: string;
   jc_actual_payment: string; crown_hedge_count: number; crown_total_stake: string;
   crown_rebate: string; final_pnl: string; note: string; details: string; created_at: string;
+  duplicate?: boolean; backup_warning?: string | null;
+}
+
+/** Idempotency key for one confirmed settlement (works on plain-HTTP LAN pages too). */
+export function newSubmissionId(): string {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 export type CrownBetKind = "against_leg1" | "against_leg2" | "parlay";
 export interface CrownBetIn {
@@ -73,10 +84,10 @@ export interface CrownBetIn {
 }
 export interface SettleRequest {
   date: string; description: string; note: string; legs: Leg[]; jc_stake: string;
-  crown_bets: CrownBetIn[]; leg1_result: "W" | "L"; leg2_result: "W" | "L"; confirm_actual: boolean; settings: Settings;
+  crown_bets: CrownBetIn[]; leg1_result: "W" | "L"; leg2_result: "W" | "L" | "unsettled"; confirm_actual: boolean; settings: Settings;
 }
 export interface SettleResult {
-  entry_type: "settled"; scenario: string; jc_total_stake: string; jc_rebate: string; jc_actual_payment: string;
+  entry_type: "settled"; scenario: string; early_settlement: boolean; jc_total_stake: string; jc_rebate: string; jc_actual_payment: string;
   jc_payout: string; crown_hedge_count: number; crown_total_stake: string; crown_rebate: string; crown_payout: string;
   final_pnl: string; details: { warnings: string[]; crown_bets: { name: string; result: string; decimal_odds: string }[] };
 }
@@ -95,14 +106,38 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return j as T;
 }
 
+export interface OcrCandidate {
+  id: number; kind: "odds" | "handicap" | "total"; value: string; raw: string; context: string;
+  format_guess: OddsFormat | null; label: string | null; supported: boolean; reason: string;
+  sign_known: boolean; confidence: number; box: [number, number, number, number];
+}
+export interface OcrResult { engine: string; candidates: OcrCandidate[]; warnings: string[] }
+
+export async function ocrUpload(file: File): Promise<OcrResult> {
+  const fd = new FormData();
+  fd.append("image", file);
+  const r = await fetch("/api/ocr", { method: "POST", body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
+  return j as OcrResult;
+}
+
+export interface SystemInfo { version: string; data_dir: string; ledger: string; settings: string; backups: string; lan_mode: boolean; warnings?: string[] }
+export interface BackupInfo { name: string; bytes: number; modified: string }
+
 export const api = {
   defaults: () => call<Settings>("GET", "/api/defaults"),
+  settings: () => call<Settings>("GET", "/api/settings"),
+  saveSettings: (s: Settings) => call<Settings>("PUT", "/api/settings", s),
+  system: () => call<SystemInfo>("GET", "/api/system"),
+  backups: () => call<BackupInfo[]>("GET", "/api/backups"),
+  backupNow: () => call<{ name: string }>("POST", "/api/backups"),
   plan: (req: PlanRequest) => call<PlanResponse>("POST", "/api/plan", req),
   restage: (req: PlanRequest & { h1_stake: string; leg1_result: "W" | "L"; actual_crown_against_leg2: OddsIn | null }) =>
     call<PlanView>("POST", "/api/restage", req),
   ledger: () => call<LedgerRow[]>("GET", "/api/ledger"),
   settlePreview: (r: SettleRequest) => call<SettleResult>("POST", "/api/settle/preview", r),
-  settle: (r: SettleRequest) => call<LedgerRow>("POST", "/api/ledger/settle", r),
+  settle: (r: SettleRequest & { submission_id: string }) => call<LedgerRow>("POST", "/api/ledger/settle", r),
   delLedger: (id: number) => call<unknown>("DELETE", `/api/ledger/${id}`),
 };
 

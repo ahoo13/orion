@@ -17,6 +17,8 @@ class OddsIn(BaseModel):
     # Where the number came from. M3 OCR/import will set "ocr"/"import"; the UI
     # must have the user confirm those before calculation.
     source: Literal["manual", "ocr", "import"] = "manual"
+    # OCR/import values are refused by every calculation unless the user confirmed them.
+    confirmed: bool = False
     # Required for every Crown quote (validated server-side).
     market: Optional[CrownMarket] = None
     line: Optional[str] = None  # handicap line, e.g. "+0.5" / "-1.5"
@@ -50,6 +52,8 @@ class LegIn(BaseModel):
     match: str = ""
     selection: str = ""
     jc_odds: str  # decimal
+    odds_source: Literal["manual", "ocr", "import"] = "manual"
+    odds_confirmed: bool = False
 
 
 class PlanRequest(BaseModel):
@@ -85,9 +89,13 @@ class SettleRequest(BaseModel):
     jc_stake: str
     crown_bets: list[CrownBetIn] = Field(default_factory=list, max_length=6)
     leg1_result: Literal["W", "L"]
-    leg2_result: Literal["W", "L"]
+    # "unsettled" = leg 2 not played/settled yet. Only valid when leg 1 LOST (early settlement).
+    leg2_result: Literal["W", "L", "unsettled"]
     confirm_actual: bool = False
     settings: SettingsIn = SettingsIn()
+    # Idempotency key from the client (one per confirmed preview). Re-sending the same id
+    # returns the already-saved record instead of writing a duplicate.
+    submission_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9-]{8,64}$")
 
 
 class LedgerIn(BaseModel):
