@@ -94,6 +94,14 @@ def _policy(r: RebateIn, confirmed: bool, note: str) -> RebatePolicy:
                         timing=Timing(r.timing), confirmed=confirmed, note=note)
 
 
+def validate_settings(st: SettingsIn) -> None:
+    """Reject settings that every calculation would reject (used before saving them)."""
+    books_from(st)
+    if st.jc_payout_cap not in (None, ""):
+        if _num(st.jc_payout_cap, "JC payout cap") <= 0:
+            raise InputError("JC payout cap must be a positive amount (leave blank for no cap)")
+
+
 def books_from(st: SettingsIn) -> dict[str, BookConfig]:
     jc = BookConfig(
         JC,
@@ -388,13 +396,20 @@ def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
     endpoint calls this with require_confirmation=False and never saves.
     """
     if require_confirmation and not req.confirm_actual:
-        raise InputError("Confirm that these bets were actually placed at these odds and that both "
+        raise InputError("Confirm that these bets were actually placed at these odds and that the "
                          "leg results are final before recording.")
     if not _DATE.match(req.date):
         raise InputError("date must be YYYY-MM-DD")
+    # Early settlement: a 2-leg accumulator is already lost when leg 1 loses, so leg 2 need
+    # not have been played. We never invent its result: the record is computed for BOTH
+    # possible leg-2 results and is only accepted if they are identical.
+    early = req.leg2_result == "unsettled"
+    if early and req.leg1_result != "L":
+        raise InputError("Leg 1 WON, so the JC ticket is still live and awaiting leg 2. It cannot be "
+                         "finalised until leg 2 settles.")
     books = books_from(req.settings)
     acc = build_jc(req, books, check_budget=False)
-    sc = f"{req.leg1_result}|{req.leg2_result}"
+    sc = "L|W" if early else f"{req.leg1_result}|{req.leg2_result}"
     cb = books[CROWN]
     bets: list[Bet] = [acc]
     stakes = {acc.name: acc.stake}
@@ -429,6 +444,16 @@ def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
     rep = evaluate(bets, [sc], books)
     if rep.scenarios[0].net != e["net"]:
         raise RuntimeError("settlement mismatch")
+    if early:
+        other = _outcome_exact(bets, stakes, books, "L|L")
+        for k in ("jc_payout", "jc_rebate", "crown_payout", "crown_rebate", "crown_stake", "net"):
+            if other[k] != e[k]:
+                dep = [d["name"] for d, l1, l2 in zip(details, e["crown"], other["crown"])
+                       if (l1["payout"], l1["rebate"]) != (l2["payout"], l2["rebate"])]
+                raise InputError("Leg 2 has not settled, but " + (", ".join(dep) or "this position") +
+                                 " depends on leg 2. Record it after leg 2 settles.")
+        for d, line in zip(details, e["crown"]):
+            d["result"] = line["result"]
     warnings = list(rep.warnings)
     cr_total = sum((st for n, st in stakes.items() if n != acc.name), ZERO)
     if acc.stake > books[JC].budget:
@@ -440,7 +465,8 @@ def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
         "date": req.date,
         "description": req.description,
         "note": req.note,
-        "scenario": sc,
+        "scenario": "L|-" if early else sc,
+        "early_settlement": early,
         "jc_total_stake": s(acc.stake),
         "jc_rebate": s(e["jc_rebate"]),
         "jc_actual_payment": s(acc.stake - books[JC].rebate.upfront_amount(acc.stake)),
@@ -451,6 +477,9 @@ def settle(req: SettleRequest, require_confirmation: bool = True) -> dict:
         "crown_payout": s(e["crown_payout"]),
         "final_pnl": s(e["net"]),
         "details": {"legs": [l.model_dump() for l in req.legs], "jc_combined_odds": str(acc.odds.normalize()),
+                    "leg_results": {"leg1": req.leg1_result,
+                                    "leg2": "not required (leg 1 lost; leg 2 unsettled)" if early
+                                    else req.leg2_result},
                     "crown_bets": details, "warnings": warnings,
                     "exact": {k: str(e[k]) for k in ("jc_rebate", "crown_rebate", "net")}},
     }

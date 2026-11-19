@@ -4,20 +4,53 @@ Start:  python -m uvicorn orion.api.main:app --host 127.0.0.1 --port 8000
 """
 from __future__ import annotations
 
+import hmac
+import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from orion import __version__
 
-from . import ledger, service
+from . import ledger, service, storage
 from .schemas import LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
 
-app = FastAPI(title="ORION", version=__version__)
+@asynccontextmanager
+async def _lifespan(_app):
+    storage.migrate_legacy_db()  # one-time copy of an M2 ledger from the checkout
+    storage.daily_backup()
+    yield
+
+
+app = FastAPI(title="ORION", version=__version__, lifespan=_lifespan)
 DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
+LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}  # "testclient" = Starlette's in-process client
+LAN_COOKIE = "orion_key"
+
+
+@app.middleware("http")
+async def lan_guard(request: Request, call_next):
+    """Local-only by default. In LAN mode (ORION_LAN_TOKEN set by the launcher) every
+    non-loopback client must present the access key once (link shown on the PC), which is
+    then kept in an HttpOnly cookie. Without LAN mode, non-loopback clients are refused."""
+    host = request.client.host if request.client else ""
+    if host in LOOPBACK:
+        return await call_next(request)
+    token = os.environ.get("ORION_LAN_TOKEN", "")
+    if not token:
+        return PlainTextResponse("ORION is in local-only mode. Start it with ORION-LAN to allow phones.", 403)
+    key = request.query_params.get("key", "")
+    if key and hmac.compare_digest(key, token):
+        resp = RedirectResponse(url=request.url.path, status_code=303)
+        resp.set_cookie(LAN_COOKIE, token, httponly=True, samesite="strict", max_age=30 * 24 * 3600)
+        return resp
+    if hmac.compare_digest(request.cookies.get(LAN_COOKIE, ""), token):
+        return await call_next(request)
+    return PlainTextResponse("ORION: access key required. Open the phone link shown in the ORION window on the PC.", 401)
 
 
 @app.exception_handler(service.InputError)
@@ -33,6 +66,53 @@ def health():
 @app.get("/api/defaults")
 def defaults():
     return SettingsIn().model_dump()
+
+
+@app.get("/api/settings")
+def get_settings():
+    """Saved settings (durable data folder) or the defaults."""
+    saved = storage.load_settings()
+    if saved is not None:
+        try:
+            return SettingsIn(**saved).model_dump()
+        except Exception:  # noqa: BLE001  corrupt/old file -> defaults
+            pass
+    return SettingsIn().model_dump()
+
+
+@app.put("/api/settings")
+def put_settings(st: SettingsIn):
+    service.validate_settings(st)  # same validation as calculations (422 on bad values)
+    storage.save_settings(st.model_dump())
+    return st.model_dump()
+
+
+@app.get("/api/system")
+def system():
+    return {"version": __version__, "data_dir": str(storage.data_dir()), "ledger": str(storage.db_path()),
+            "settings": str(storage.settings_path()), "backups": str(storage.backup_dir()),
+            "lan_mode": bool(os.environ.get("ORION_LAN_TOKEN"))}
+
+
+@app.get("/api/backups")
+def backups_list():
+    return storage.list_backups()
+
+
+@app.post("/api/backups")
+def backups_create():
+    p = storage.create_backup("manual")
+    if p is None:
+        raise HTTPException(status_code=404, detail="no ledger yet")
+    return {"name": p.name}
+
+
+@app.get("/api/backups/{name}")
+def backups_download(name: str):
+    p = storage.backup_file(name)
+    if p is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(p, media_type="application/octet-stream", filename=p.name)
 
 
 @app.post("/api/plan")

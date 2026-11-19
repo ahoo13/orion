@@ -16,6 +16,7 @@ from pathlib import Path
 
 from orion.engine.money import D
 
+from . import storage
 from .schemas import LedgerIn
 
 FIELDS = ["id", "date", "entry_type", "description", "jc_total_stake", "jc_rebate", "jc_actual_payment",
@@ -30,9 +31,8 @@ class LedgerError(ValueError):
 
 
 def db_path() -> Path:
-    p = Path(os.environ.get("ORION_DB", Path(__file__).resolve().parents[2] / "data" / "orion.sqlite"))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+    """Durable per-user location (see storage.py), not the app checkout."""
+    return storage.db_path()
 
 
 def _conn() -> sqlite3.Connection:
@@ -84,6 +84,7 @@ def _insert(data: dict) -> dict:
             [data.get(k, "") for k in INSERT_FIELDS],
         )
         rid = cur.lastrowid
+    storage.daily_backup()
     return get(rid)
 
 
@@ -119,6 +120,9 @@ def all_rows() -> list[dict]:
 
 
 def delete(rid: int) -> bool:
+    if not get(rid):
+        return False
+    storage.create_backup("before-delete")  # deletions are always recoverable
     with _db() as c:
         return c.execute("DELETE FROM ledger WHERE id = ?", (rid,)).rowcount > 0
 

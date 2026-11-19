@@ -85,7 +85,8 @@ class SettleRequest(BaseModel):
     jc_stake: str
     crown_bets: list[CrownBetIn] = Field(default_factory=list, max_length=6)
     leg1_result: Literal["W", "L"]
-    leg2_result: Literal["W", "L"]
+    # "unsettled" = leg 2 not played/settled yet. Only valid when leg 1 LOST (early settlement).
+    leg2_result: Literal["W", "L", "unsettled"]
     confirm_actual: bool = False
     settings: SettingsIn = SettingsIn()
 

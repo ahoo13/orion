@@ -73,10 +73,10 @@ export interface CrownBetIn {
 }
 export interface SettleRequest {
   date: string; description: string; note: string; legs: Leg[]; jc_stake: string;
-  crown_bets: CrownBetIn[]; leg1_result: "W" | "L"; leg2_result: "W" | "L"; confirm_actual: boolean; settings: Settings;
+  crown_bets: CrownBetIn[]; leg1_result: "W" | "L"; leg2_result: "W" | "L" | "unsettled"; confirm_actual: boolean; settings: Settings;
 }
 export interface SettleResult {
-  entry_type: "settled"; scenario: string; jc_total_stake: string; jc_rebate: string; jc_actual_payment: string;
+  entry_type: "settled"; scenario: string; early_settlement: boolean; jc_total_stake: string; jc_rebate: string; jc_actual_payment: string;
   jc_payout: string; crown_hedge_count: number; crown_total_stake: string; crown_rebate: string; crown_payout: string;
   final_pnl: string; details: { warnings: string[]; crown_bets: { name: string; result: string; decimal_odds: string }[] };
 }
@@ -95,8 +95,16 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return j as T;
 }
 
+export interface SystemInfo { version: string; data_dir: string; ledger: string; settings: string; backups: string; lan_mode: boolean }
+export interface BackupInfo { name: string; bytes: number; modified: string }
+
 export const api = {
   defaults: () => call<Settings>("GET", "/api/defaults"),
+  settings: () => call<Settings>("GET", "/api/settings"),
+  saveSettings: (s: Settings) => call<Settings>("PUT", "/api/settings", s),
+  system: () => call<SystemInfo>("GET", "/api/system"),
+  backups: () => call<BackupInfo[]>("GET", "/api/backups"),
+  backupNow: () => call<{ name: string }>("POST", "/api/backups"),
   plan: (req: PlanRequest) => call<PlanResponse>("POST", "/api/plan", req),
   restage: (req: PlanRequest & { h1_stake: string; leg1_result: "W" | "L"; actual_crown_against_leg2: OddsIn | null }) =>
     call<PlanView>("POST", "/api/restage", req),
