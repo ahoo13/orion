@@ -114,7 +114,11 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.c.post("/api/ledger", json=bad).status_code, 422)
 
     def test_ocr_stub(self):
-        self.assertEqual(self.c.post("/api/ocr").status_code, 501)
+        # V1: the M2 "501 not implemented" stub is now a real endpoint. A request without an
+        # image is still rejected and never produces values (full OCR tests: test_ocr.py).
+        r = self.c.post("/api/ocr")
+        self.assertIn(r.status_code, (422, 501))
+        self.assertNotIn("candidates", r.json())
 
 
 if __name__ == "__main__":

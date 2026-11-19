@@ -59,7 +59,14 @@ def _on_grid(v: Decimal, inc: Decimal, what: str) -> None:
         raise InputError(f"{what} {v} is not a multiple of the stake increment {inc}")
 
 
+def _require_confirmed(source: str, confirmed: bool, what: str) -> None:
+    if source != "manual" and not confirmed:
+        raise InputError(f"{what}: value read from a screenshot ({source}) must be checked and confirmed "
+                         "by you before it can be used.")
+
+
 def _odds(o: OddsIn, what: str) -> Decimal:
+    _require_confirmed(o.source, o.confirmed, what)
     v = _num(o.value, what)
     try:
         return to_decimal_odds(v, OddsFormat(o.format))
@@ -140,6 +147,8 @@ def build_jc(req, books, check_budget: bool = True) -> Bet:
     _on_grid(stake, books[JC].increment, "JC stake")
     if check_budget and stake > books[JC].budget:
         raise InputError(f"JC stake {stake} exceeds the JC budget {books[JC].budget}")
+    for i, leg in enumerate(req.legs, 1):
+        _require_confirmed(leg.odds_source, leg.odds_confirmed, f"JC leg {i} odds")
     o1 = _num(req.legs[0].jc_odds, "JC leg 1 odds")
     o2 = _num(req.legs[1].jc_odds, "JC leg 2 odds")
     for o in (o1, o2):

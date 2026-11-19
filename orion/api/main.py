@@ -10,7 +10,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -126,10 +127,25 @@ def restage(req: RestageRequest):
 
 
 @app.post("/api/ocr")
-def ocr():
-    # M3: plug an orion.ocr.OddsRecogniser here. Results are returned as OddsIn with
-    # source="ocr" and must be confirmed by the user before /api/plan.
-    raise HTTPException(status_code=501, detail="Screenshot OCR arrives in M3. Enter odds manually.")
+async def ocr(image: UploadFile = File(...)):
+    """Screenshot -> CANDIDATE values only. Nothing is calculated or saved here; the user must
+    check, assign and confirm each value (calculations reject unconfirmed OCR values)."""
+    from orion.ocr import engine, parse
+    data = await image.read(engine.MAX_BYTES + 1)
+    try:
+        lines = await run_in_threadpool(engine.recognise, data)
+    except engine.OcrUnavailable as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
+    except engine.BadImage as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    cands = parse.extract(lines)
+    return {
+        "engine": "RapidOCR (local, offline)",
+        "lines": [{"text": l.text, "box": l.box, "score": round(l.score, 3)} for l in lines],
+        "candidates": [c.to_dict() for c in cands],
+        "warnings": ["Values are CANDIDATES read by OCR. Check every value against the screenshot before use.",
+                     "Quarter and whole handicap lines and over/under lines cannot be used as binary hedges."],
+    }
 
 
 @app.post("/api/settle/preview")

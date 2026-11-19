@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, cents, fracToPct, fromCents, pctToFrac,
   CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
-  PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo,
+  PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo, Leg,
 } from "./api";
 import { fingerprint, isFresh } from "./stale";
 import { LatestGate, runLatest } from "./latest";
+import ScreenshotImport, { OcrAssignment } from "./ScreenshotImport";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -48,7 +49,7 @@ function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => vo
   const o = p.odds;
   return (
     <label className="field">
-      <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}</span>
+      <span>{p.label} {p.tag && <em className={`tag ${p.tag}`}>{p.tag}</em>}{o.source === "ocr" && <em className="tag actual">from screenshot ✓</em>}</span>
       <select value={o.market ?? ""} onChange={(e) => p.onChange({ ...o, market: (e.target.value || null) as CrownMarket | null, line: e.target.value === "handicap" ? o.line ?? "" : null })}>
         <option value="">— Crown market type —</option>
         {markets.includes("double_chance") && <option value="double_chance">Double chance (e.g. X2)</option>}
@@ -458,7 +459,7 @@ export default function App() {
   const [view, setView] = useState<"calc" | "ledger">("calc");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [legs, setLegs] = useState([
+  const [legs, setLegs] = useState<Leg[]>([
     { match: "", selection: "", jc_odds: "" },
     { match: "", selection: "", jc_odds: "" },
   ]);
@@ -497,6 +498,24 @@ export default function App() {
     finally { setBusy(false); }
   };
 
+  // Only values the user assigned AND ticked arrive here; they are sent as source "ocr", confirmed.
+  const applyOcr = (items: OcrAssignment[]) => {
+    const nl = legs.map((l) => ({ ...l }));
+    let a1 = { ...q1 }, a2 = { ...q2 }, w1 = { ...u1 };
+    const ocr = { source: "ocr" as const, confirmed: true };
+    for (const it of items) {
+      if (it.target === "jc1" || it.target === "jc2") {
+        const i = it.target === "jc1" ? 0 : 1;
+        nl[i] = { ...nl[i], jc_odds: it.value, odds_source: "ocr", odds_confirmed: true };
+      } else if (it.target === "q1") a1 = { ...a1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q2") a2 = { ...a2, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "u1") w1 = { ...w1, value: it.value, format: it.format, ...ocr };
+      else if (it.target === "q1line") a1 = { ...a1, market: "handicap", line: it.value };
+      else if (it.target === "q2line") a2 = { ...a2, market: "handicap", line: it.value };
+    }
+    setLegs(nl); setQ1(a1); setQ2(a2); setU1(w1);
+  };
+
   const loadExample = () => {
     setLegs(EXAMPLE.legs); setStake(EXAMPLE.stake); setQ1(EXAMPLE.q1); setQ2(EXAMPLE.q2); setU1({ ...EMPTY_ODDS });
   };
@@ -519,6 +538,7 @@ export default function App() {
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
+          <ScreenshotImport onApply={applyOcr} />
           <section className="card">
             <div className="row-between">
               <h3>JC two-leg accumulator</h3>
@@ -599,7 +619,7 @@ export default function App() {
           )}
         </main>
       )}
-      <footer>Analysis only · manual odds · no bets are placed · OCR input arrives in M3</footer>
+      <footer>Analysis only · no bets are placed · no guaranteed or risk-free profit · OCR values must be confirmed by you</footer>
     </div>
   );
 }

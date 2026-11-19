@@ -26,7 +26,10 @@ export interface Settings {
   jc_odds_rounding: "none" | "round2" | "floor2";
   jc_payout_cap: string | null;
 }
-export interface Leg { match: string; selection: string; jc_odds: string }
+export interface Leg {
+  match: string; selection: string; jc_odds: string;
+  odds_source?: "manual" | "ocr" | "import"; odds_confirmed?: boolean;
+}
 export interface PlanRequest {
   legs: Leg[];
   jc_stake: string;
@@ -93,6 +96,22 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
     throw new Error(typeof d === "string" ? d : JSON.stringify(d ?? r.statusText));
   }
   return j as T;
+}
+
+export interface OcrCandidate {
+  id: number; kind: "odds" | "handicap" | "total"; value: string; raw: string; context: string;
+  format_guess: OddsFormat | null; label: string | null; supported: boolean; reason: string;
+  sign_known: boolean; confidence: number; box: [number, number, number, number];
+}
+export interface OcrResult { engine: string; candidates: OcrCandidate[]; warnings: string[] }
+
+export async function ocrUpload(file: File): Promise<OcrResult> {
+  const fd = new FormData();
+  fd.append("image", file);
+  const r = await fetch("/api/ocr", { method: "POST", body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : r.statusText);
+  return j as OcrResult;
 }
 
 export interface SystemInfo { version: string; data_dir: string; ledger: string; settings: string; backups: string; lan_mode: boolean }
