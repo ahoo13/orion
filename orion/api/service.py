@@ -12,7 +12,7 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, localcontext
 from typing import Optional
 
 from orion.engine.config import CROWN, JC, BookConfig
-from orion.engine.hedge_check import CrownQuote, HedgeCheck, HedgeSpecError, JcSelection, Match, check_hedge
+from orion.engine.hedge_check import MAX_LINE, CrownQuote, shown, HedgeCheck, HedgeSpecError, JcSelection, Match, check_hedge
 from orion.engine.markets import WIN_LOSE, accumulator, selection_map, single
 from orion.engine.money import ENGINE_PREC, ZERO, D, money
 from orion.engine.odds import OddsFormat, to_decimal_odds
@@ -85,6 +85,9 @@ def _crown_odds(o: Optional[OddsIn], what: str) -> Decimal:
         if not o.line or not str(o.line).strip():
             raise InputError(f"{what}: enter the handicap line (e.g. +0.5)")
         line = _num(o.line, f"{what} handicap line")
+        if line.copy_abs() > MAX_LINE:  # context-free, before any arithmetic on the value (e.g. "+1e1000000")
+            raise InputError(f"NO VALID HEDGE - {what}: handicap line {shown(o.line)} is outside the supported range "
+                             f"(-{MAX_LINE} to +{MAX_LINE} goals)")
         if (abs(line) * 2) % 2 != 1:  # only x.5 lines settle as full win / full loss
             raise InputError(
                 f"{what}: handicap line {line} is not supported. Only half-ball lines (±0.5, ±1.5, ...) are "

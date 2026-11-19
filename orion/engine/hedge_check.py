@@ -31,7 +31,14 @@ from .settlement import HALF_LOSS, HALF_WIN, LOSS, PUSH, WIN, Settlement, settle
 
 Pick = Literal["team1", "draw", "team2"]
 MAX_LINE = Decimal(10)  # goals; far beyond any real football handicap
+JC_LINE = re.compile(r"^(?:[+-][0-9]{1,12}|0)$")  # signed whole number, bounded length
 SIGNED_LINE = re.compile(r"^[+-]\d+(\.(0|00|25|5|50|75))?$|^0(\.0+)?$")
+
+
+def shown(raw) -> str:
+    """Submitted text as echoed in error messages (bounded length)."""
+    s = str(raw)
+    return s if len(s) <= 24 else s[:20] + "..."
 
 
 class HedgeSpecError(ValueError):
@@ -59,7 +66,7 @@ class Match:
             return 1
         if t == _norm(self.team2):
             return -1
-        raise HedgeSpecError(f"{what}: team '{team}' is not one of this match's teams "
+        raise HedgeSpecError(f"{what}: team '{shown(team)}' is not one of this match's teams "
                              f"('{self.team1}' / '{self.team2}')")
 
     def describe(self, m: int, bound: int) -> str:
@@ -81,12 +88,15 @@ class JcSelection:
         if self.market == "1x2":
             return 0
         raw = str(self.line or "").strip()
-        try:
-            v = Decimal(raw)
-        except (InvalidOperation, ValueError):
-            raise HedgeSpecError("JC handicap line must be a signed whole number such as -1 or +1") from None
-        if v != v.to_integral_value() or raw[0] not in "+-0":
+        # Plain ASCII digits only (no exponent, underscore, Unicode digit, inf/NaN), checked as
+        # TEXT, and the +/-MAX_LINE range checked on the Decimal BEFORE int(): no submitted value
+        # can make validation do work proportional to its magnitude.
+        if not JC_LINE.match(raw):
             raise HedgeSpecError("JC handicap line must be a signed whole number such as -1 or +1")
+        v = Decimal(raw)
+        if not v.is_finite() or v.copy_abs() > MAX_LINE:
+            raise HedgeSpecError(f"JC handicap line {shown(raw)} is outside the supported range "
+                                 f"(-{MAX_LINE} to +{MAX_LINE} goals)")
         return int(v)
 
     def wins(self, margin: int) -> bool:
@@ -108,7 +118,7 @@ class CrownQuote:
             if not raw:
                 raise HedgeSpecError(f"{what}: enter the handicap line as quoted for {self.team}")
             if not SIGNED_LINE.match(raw):
-                raise HedgeSpecError(f"{what}: handicap line '{raw}' must carry its quoted sign (e.g. +0.5 or -0.5)")
+                raise HedgeSpecError(f"{what}: handicap line '{shown(raw)}' must carry its quoted sign (e.g. +0.5 or -0.5)")
             return settle_handicap(Decimal(raw), side * margin)
         if self.market == "moneyline":
             # football 1X2 "win" on one team: wins only if that team wins; a draw loses
@@ -150,12 +160,12 @@ def _norm(s: str) -> str:
 def _check_supported_range(sel: JcSelection, quote: CrownQuote, what: str) -> None:
     """Reject out-of-range lines before enumerating outcomes (bounded work for any input)."""
     if abs(sel.jc_line()) > MAX_LINE:
-        raise HedgeSpecError(f"JC handicap line {sel.line} is outside the supported range "
+        raise HedgeSpecError(f"JC handicap line {shown(sel.line)} is outside the supported range "
                              f"(-{MAX_LINE} to +{MAX_LINE} goals)")
     if quote.market == "handicap":
         raw = (quote.line or "").strip()
-        if raw and SIGNED_LINE.match(raw) and abs(Decimal(raw)) > MAX_LINE:
-            raise HedgeSpecError(f"{what}: handicap line {raw} is outside the supported range "
+        if raw and SIGNED_LINE.match(raw) and Decimal(raw).copy_abs() > MAX_LINE:
+            raise HedgeSpecError(f"{what}: handicap line {shown(raw)} is outside the supported range "
                                  f"(-{MAX_LINE} to +{MAX_LINE} goals)")
 
 
@@ -164,8 +174,8 @@ def _bound(sel: JcSelection, quote: CrownQuote) -> int:
     at most MAX_LINE + 4 whatever text was submitted (malformed lines are rejected later)."""
     lines = [min(abs(sel.jc_line()), int(MAX_LINE))]
     raw = (quote.line or "").strip()
-    if raw and SIGNED_LINE.match(raw) and abs(Decimal(raw)) <= MAX_LINE:
-        lines.append(int(abs(Decimal(raw))) + 1)
+    if raw and SIGNED_LINE.match(raw) and Decimal(raw).copy_abs() <= MAX_LINE:
+        lines.append(int(Decimal(raw).copy_abs()) + 1)
     return max(lines) + 3
 
 

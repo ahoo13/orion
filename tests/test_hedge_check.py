@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -376,6 +377,72 @@ class GateMatrix(unittest.TestCase):
                                                   "quote": {"value": "0.95", "format": "hk", "market": "handicap",
                                                             "team": RSL, "line": "+1.5"}})
         self.assertEqual(r.status_code, 422)
+
+
+# ------------------------------------------------------------------ Codex finding on 3d1750e: exponent / overflow lines
+class ExponentAndOverflowLines(unittest.TestCase):
+    """Signed exponential JC lines (e.g. "+1e1000000") used to be converted with int() before
+    the range check, hanging validation. A regression here must FAIL, not hang the suite, so
+    the core case runs in a subprocess with a timeout."""
+
+    def test_signed_exponential_jc_line_rejected_in_bounded_time(self):
+        import subprocess
+        import sys
+        code = "\n".join([
+            "from orion.engine.hedge_check import *",
+            "m = Match('Seattle Sounders', 'Real Salt Lake')",
+            "for jl in ('+1e1000000', '-1e1000000'):",
+            "    try:",
+            "        check_hedge(m, JcSelection('team1', 'handicap', jl), CrownQuote('handicap', 'Real Salt Lake', '+1.5'))",
+            "        print('ACCEPTED', jl)",
+            "    except HedgeSpecError:",
+            "        print('REJECTED', jl)",
+        ])
+        root = str(Path(__file__).resolve().parents[1])
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.stdout.split(), ["REJECTED", "+1e1000000", "REJECTED", "-1e1000000"], out.stderr)
+
+    def test_non_plain_jc_lines_rejected_fast(self):
+        import time
+        for jl in ("+1E5", "1e9", "+inf", "-Infinity", "NaN", "+1_000", "+１", "+1000000000000000", "+1.0", " "):
+            with self.subTest(jc_line=jl):
+                t = time.perf_counter()
+                with self.assertRaises(HedgeSpecError):
+                    check_hedge(MATCH, JcSelection("team1", "handicap", jl), hc(RSL, "+1.5"))
+                self.assertLess(time.perf_counter() - t, 0.5)
+        self.assertTrue(check_hedge(MATCH, JcSelection("team1", "handicap", "-1"), hc(RSL, "+1.5")).valid)
+        self.assertTrue(check_hedge(MATCH, JcSelection("team1", "handicap", "0"), hc(RSL, "+0.5")).valid)
+
+    def test_crown_exponential_and_huge_lines_return_controlled_422_everywhere(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            with mock.patch.dict(os.environ, {"ORION_HOME": tmp}):
+                from orion.api.main import app
+                c = TestClient(app, raise_server_exceptions=False)
+                huge = "+" + "9" * 1_000_005 + ".5"
+                for line in ("+1e1000000", "-1e1000000", "+1E3", huge):
+                    q = {"value": "0.95", "format": "hk", "market": "handicap", "team": RSL, "line": line}
+                    settle = {"date": "2026-11-19", "legs": LEGS, "jc_stake": "1000", "leg1_result": "L",
+                              "leg2_result": "unsettled", "confirm_actual": True,
+                              "crown_bets": [{"kind": "against_leg1", "stake": "854", "odds": q}]}
+                    for ep, payload in (("/api/plan", body(q)), ("/api/hedge/check", {"leg": LEGS[0], "quote": q}),
+                                        ("/api/ledger/settle", settle)):
+                        with self.subTest(line=line[:12], endpoint=ep):
+                            r = c.post(ep, json=payload)
+                            self.assertEqual(r.status_code, 422, r.text[:200])  # never a 500
+                            self.assertIn("NO VALID HEDGE", r.json()["detail"])
+                            self.assertLess(len(r.text), 600)  # submitted value is not echoed in full
+                leg = dict(LEGS[0], jc_market="handicap", jc_line="+1e1000000")
+                q = {"value": "0.95", "format": "hk", "market": "handicap", "team": RSL, "line": "+1.5"}
+                for ep, payload in (("/api/plan", body(q, legs=[leg, LEGS[1]])),
+                                    ("/api/hedge/check", {"leg": leg, "quote": q})):
+                    with self.subTest(jc_line="+1e1000000", endpoint=ep):
+                        r = c.post(ep, json=payload)
+                        self.assertEqual(r.status_code, 422)
+                        self.assertIn("NO VALID HEDGE", r.json()["detail"])
+                self.assertEqual(c.get("/api/ledger").json(), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
