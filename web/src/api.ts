@@ -6,6 +6,8 @@ export type CrownMarket = "double_chance" | "moneyline" | "handicap";
 export interface OddsIn {
   value: string; format: OddsFormat; source?: "manual" | "ocr" | "import";
   market?: CrownMarket | null; line?: string | null;
+  // mandatory hedge validation: the team the Crown bet is ON (named as on the JC ticket)
+  team?: string | null; dc_kind?: "team_or_draw" | "either_team" | null;
 }
 export interface RebateIn {
   rate: string;
@@ -29,6 +31,13 @@ export interface Settings {
 export interface Leg {
   match: string; selection: string; jc_odds: string;
   odds_source?: "manual" | "ocr" | "import"; odds_confirmed?: boolean;
+  // mandatory hedge validation: teams exactly as on the JC ticket + the exact JC pick
+  team1?: string; team2?: string; jc_market?: "1x2" | "handicap"; jc_line?: string | null;
+  jc_pick?: "team1" | "draw" | "team2" | null;
+}
+export interface HedgeCheckResult {
+  valid: boolean; verdict: string; jc_wins_on: string[]; hedge_must_win_on: string[];
+  hedge_wins_on: string[]; failures: string[];
 }
 export interface PlanRequest {
   legs: Leg[];
@@ -128,6 +137,8 @@ export interface BackupInfo { name: string; bytes: number; modified: string }
 export const api = {
   defaults: () => call<Settings>("GET", "/api/defaults"),
   settings: () => call<Settings>("GET", "/api/settings"),
+  hedgeCheck: (leg: Leg, quote: OddsIn, mode: "against" | "same" = "against") =>
+    call<HedgeCheckResult>("POST", "/api/hedge/check", { leg, quote, mode }),
   saveSettings: (s: Settings) => call<Settings>("PUT", "/api/settings", s),
   system: () => call<SystemInfo>("GET", "/api/system"),
   backups: () => call<BackupInfo[]>("GET", "/api/backups"),

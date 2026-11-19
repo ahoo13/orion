@@ -2,12 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, cents, newSubmissionId, fracToPct, fromCents, pctToFrac,
   CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
-  PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo, Leg,
+  PlanView, SettleRequest, SettleResult, Settings, SystemInfo, BackupInfo, Leg, HedgeCheckResult,
 } from "./api";
 import { fingerprint, isFresh } from "./stale";
 import { LatestGate, runLatest } from "./latest";
 import ScreenshotImport, { OcrAssignment } from "./ScreenshotImport";
-import { withMarket } from "./odds";
+import { withMarket, withSide } from "./odds";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -23,14 +23,16 @@ const today = () => {
 // TEST odds only - not market data.
 const EXAMPLE = {
   legs: [
-    { match: "Example A v B", selection: "A win", jc_odds: "1.80" },
-    { match: "Example C v D", selection: "C win", jc_odds: "1.90" },
-  ],
+    { match: "Example A v B", selection: "A win", jc_odds: "1.80", team1: "Example A", team2: "Example B", jc_market: "1x2", jc_pick: "team1" },
+    { match: "Example C v D", selection: "C win", jc_odds: "1.90", team1: "Example C", team2: "Example D", jc_market: "1x2", jc_pick: "team1" },
+  ] as Leg[],
   stake: "1000",
-  q1: { value: "0.95", format: "hk", market: "double_chance" } as OddsIn,
-  q2: { value: "0.90", format: "hk", market: "double_chance" } as OddsIn,
+  q1: { value: "0.95", format: "hk", market: "double_chance", dc_kind: "team_or_draw", team: "Example B" } as OddsIn,
+  q2: { value: "0.90", format: "hk", market: "double_chance", dc_kind: "team_or_draw", team: "Example D" } as OddsIn,
 };
 const EMPTY_ODDS: OddsIn = { value: "", format: "hk", market: null, line: null };
+// the exact Crown side is known (double chance kind, or the team for handicap / win-only)
+const hasSide = (q: OddsIn) => (q.market === "double_chance" ? !!q.dc_kind && (q.dc_kind === "either_team" || !!q.team) : !!q.team);
 const signClass = (v: string) => (v.startsWith("-") ? "neg" : v === "0.00" ? "" : "pos");
 
 // ---------------------------------------------------------------- inputs
@@ -45,10 +47,44 @@ function Field(p: { label: string; value: string; onChange: (v: string) => void;
   );
 }
 
-function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string; marketOptions?: CrownMarket[] }) {
+// Live result of the mandatory hedge-market validation for one Crown quote.
+function HedgeVerdict({ leg, quote, mode }: { leg: Leg; quote: OddsIn; mode: "against" | "same" }) {
+  const [res, setRes] = useState<HedgeCheckResult | null>(null);
+  const [err, setErr] = useState("");
+  const seq = useRef(0);
+  const ready = !!(leg.team1?.trim() && leg.team2?.trim() && leg.jc_pick && quote.market);
+  const key = fingerprint({ leg: { ...leg, jc_odds: "" }, quote: { ...quote, value: "", format: "" }, mode });
+  useEffect(() => {
+    setRes(null); setErr("");
+    if (!ready) return;
+    const id = ++seq.current;
+    const t = setTimeout(() => {
+      api.hedgeCheck(leg, quote, mode)
+        .then((r) => { if (seq.current === id) setRes(r); })
+        .catch((e) => { if (seq.current === id) setErr((e as Error).message); });
+    }, 250);
+    return () => clearTimeout(t);
+  }, [key]);
+  if (!ready) return <small className="muted">Hedge check: enter both teams and the JC pick for this leg, then choose the Crown market and side.</small>;
+  if (err) return <div className="hedge bad">✗ {err}</div>;
+  if (!res) return <small className="muted">Checking hedge…</small>;
+  return res.valid
+    ? <div className="hedge ok">✓ {mode === "same" ? "Matches the JC pick" : "VALID HEDGE"} — Crown bet wins on: {res.hedge_wins_on.join(", ")}</div>
+    : <div className="hedge bad">✗ NO VALID HEDGE — no stake will be calculated.<ul>{res.failures.slice(0, 4).map((f) => <li key={f}>{f}</li>)}</ul>
+        {res.failures.length > 4 && <small>+{res.failures.length - 4} more outcome(s)</small>}</div>;
+}
+
+function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => void; hint?: string; tag?: string; marketOptions?: CrownMarket[]; leg?: Leg; mode?: "against" | "same" }) {
   const markets = p.marketOptions ?? ["double_chance", "moneyline", "handicap"];
   const o = p.odds;
   const [cleared, setCleared] = useState(false);
+  const t1 = p.leg?.team1?.trim() || "", t2 = p.leg?.team2?.trim() || "";
+  const side = (patch: { team?: string | null; dc_kind?: "team_or_draw" | "either_team" | null; line?: string | null }) => {
+    const r = withSide(o, patch as never);  // a price is quoted for one exact side
+    setCleared(r.cleared);
+    p.onChange(r.quote as OddsIn);
+  };
+  const dcValue = o.dc_kind === "either_team" ? "either" : o.dc_kind === "team_or_draw" && o.team ? `tod:${o.team}` : "";
   useEffect(() => { if (o.value.trim()) setCleared(false); }, [o.value]);
   return (
     <label className="field">
@@ -61,13 +97,31 @@ function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => vo
       }}>
         <option value="">— Crown market type —</option>
         {markets.includes("double_chance") && <option value="double_chance">Double chance (e.g. X2)</option>}
-        {markets.includes("moneyline") && <option value="moneyline">Two-way moneyline (no draw)</option>}
+        {markets.includes("moneyline") && <option value="moneyline">Win only (a draw loses)</option>}
         {markets.includes("handicap") && <option value="handicap">Handicap, half-ball line only (±0.5, ±1.5…)</option>}
       </select>
+      {p.leg && (o.market === "handicap" || o.market === "moneyline") && (
+        <select value={o.team ?? ""} onChange={(e) => side({ team: e.target.value || null })}>
+          <option value="">— Crown bet is ON which team? —</option>
+          {t1 && <option value={t1}>{t1}</option>}
+          {t2 && <option value={t2}>{t2}</option>}
+        </select>
+      )}
+      {p.leg && o.market === "double_chance" && (
+        <select value={dcValue} onChange={(e) => {
+          const v = e.target.value;
+          side(v === "either" ? { dc_kind: "either_team", team: null } : v ? { dc_kind: "team_or_draw", team: v.slice(4) } : { dc_kind: null, team: null });
+        }}>
+          <option value="">— which double chance? —</option>
+          {t1 && <option value={`tod:${t1}`}>{t1} or draw</option>}
+          {t2 && <option value={`tod:${t2}`}>{t2} or draw</option>}
+          <option value="either">Either team wins (no draw)</option>
+        </select>
+      )}
       <div className="odds-row">
         {o.market === "handicap" && (
-          <input className="line" value={o.line ?? ""} placeholder="line +0.5" inputMode="decimal"
-            onChange={(e) => p.onChange({ ...o, line: e.target.value })} />
+          <input className="line" value={o.line ?? ""} placeholder={o.team ? `line for ${o.team}, e.g. +0.5` : "line +0.5"} inputMode="decimal"
+            onChange={(e) => side({ line: e.target.value })} />
         )}
         <input value={o.value} inputMode="decimal" placeholder={o.format === "hk" ? "odds e.g. 0.95" : "odds e.g. 1.95"}
           onChange={(e) => p.onChange({ ...o, value: e.target.value })} />
@@ -76,7 +130,8 @@ function OddsField(p: { label: string; odds: OddsIn; onChange: (o: OddsIn) => vo
           <option value="decimal">Decimal</option>
         </select>
       </div>
-      {cleared && <small className="neg">Price cleared because the market changed — enter the price for the new market.</small>}
+      {cleared && <small className="neg">Price cleared because the market or side changed — enter the price quoted for it.</small>}
+      {p.leg && <HedgeVerdict leg={p.leg} quote={o} mode={p.mode ?? "against"} />}
       {p.hint && <small>{p.hint}</small>}
     </label>
   );
@@ -224,7 +279,8 @@ function Restage({ req, staged, onActual }: { req: PlanRequest; staged: PlanView
   const h1 = staged.bets.find((b) => b.name.includes("H1"))?.stake ?? "0";
   const [h1Stake, setH1] = useState(h1);
   const [result, setResult] = useState<"W" | "L">("W");
-  const [actual, setActual] = useState<OddsIn>({ ...EMPTY_ODDS, format: req.crown_against_leg2.format, market: req.crown_against_leg2.market });
+  const [actual, setActual] = useState<OddsIn>({ ...EMPTY_ODDS, format: req.crown_against_leg2.format, market: req.crown_against_leg2.market,
+    team: req.crown_against_leg2.team, dc_kind: req.crown_against_leg2.dc_kind, line: req.crown_against_leg2.line });
   const [out, setOut] = useState<{ fp: string; plan: PlanView } | null>(null);
   const [err, setErr] = useState("");
   const inputs = { req, h1Stake, result, actual: result === "W" ? actual : null };
@@ -262,7 +318,7 @@ function Restage({ req, staged, onActual }: { req: PlanRequest; staged: PlanView
             <option value="W">Leg 1 WON (JC ticket alive)</option><option value="L">Leg 1 LOST (JC ticket dead)</option>
           </select></label>
         <Field label="Crown H1 stake actually placed ¥" value={h1Stake} onChange={setH1} />
-        {result === "W" && <OddsField label="ACTUAL Crown odds against leg 2" tag="actual" odds={actual} onChange={setActual} hint="Required. Enter the odds available now." />}
+        {result === "W" && <OddsField label="ACTUAL Crown odds against leg 2" tag="actual" odds={actual} onChange={setActual} leg={req.legs[1]} hint="Required. Enter the odds available now." />}
       </div>
       <button onClick={run}>Recalculate</button>
       {err && <div className="error">{err}</div>}
@@ -369,8 +425,9 @@ function RecordActual({ req, plans, actualH2, onSaved }: { req: PlanRequest; pla
                 {(Object.keys(KIND_LABEL) as CrownBetKind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </select></label>
             <Field label="Stake actually placed ¥" value={b.stake} onChange={(v) => setBet(i, { stake: v })} />
-            <OddsField label={b.kind === "parlay" ? "Actual odds against leg 2" : "Actual odds obtained"} tag="actual" odds={b.odds} onChange={(o) => setBet(i, { odds: o })} />
-            {b.kind === "parlay" && <OddsField label="Actual leg 1 WIN odds" tag="actual" odds={b.parlay_leg1_win_odds ?? EMPTY_ODDS} onChange={(o) => setBet(i, { parlay_leg1_win_odds: o })} />}
+            <OddsField label={b.kind === "parlay" ? "Actual odds against leg 2" : "Actual odds obtained"} tag="actual" odds={b.odds} onChange={(o) => setBet(i, { odds: o })}
+              leg={b.kind === "against_leg1" ? req.legs[0] : req.legs[1]} />
+            {b.kind === "parlay" && <OddsField label="Actual leg 1 WIN odds" tag="actual" odds={b.parlay_leg1_win_odds ?? EMPTY_ODDS} onChange={(o) => setBet(i, { parlay_leg1_win_odds: o })} leg={req.legs[0]} mode="same" />}
           </div>
           <div className="row-wrap">
             <label className="check"><input type="checkbox" checked={b.placed_after_leg1} onChange={(e) => setBet(i, { placed_after_leg1: e.target.checked })} /> Placed after leg 1 settled</label>
@@ -504,6 +561,7 @@ export default function App() {
   const cur = currentReq();
   const fresh = res !== null && cur !== null && isFresh(res.fp, cur);
 
+  const patchLeg = (i: number, patch: Partial<Leg>) => setLegs(legs.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   const setLeg = (i: number, k: "match" | "selection" | "jc_odds", v: string) =>
     setLegs(legs.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
 
@@ -560,7 +618,7 @@ export default function App() {
 
       {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
-          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market }} onApply={applyOcr} />
+          <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market, sided: { q1: hasSide(q1), q2: hasSide(q2), u1: hasSide(u1) } }} onApply={applyOcr} />
           <section className="card">
             <div className="row-between">
               <h3>JC two-leg accumulator</h3>
@@ -573,6 +631,24 @@ export default function App() {
                   <Field label="Match" mode="text" value={l.match} onChange={(v) => setLeg(i, "match", v)} placeholder="Home v Away" />
                   <Field label="Selection" mode="text" value={l.selection} onChange={(v) => setLeg(i, "selection", v)} placeholder="e.g. Home win" />
                   <Field label="JC decimal odds" value={l.jc_odds} onChange={(v) => setLeg(i, "jc_odds", v)} placeholder="e.g. 1.80" />
+                  <div className="grid two">
+                    <Field label="Team 1 (as on JC ticket)" mode="text" value={l.team1 ?? ""} onChange={(v) => patchLeg(i, { team1: v })} placeholder="first-listed team" />
+                    <Field label="Team 2 (as on JC ticket)" mode="text" value={l.team2 ?? ""} onChange={(v) => patchLeg(i, { team2: v })} placeholder="second-listed team" />
+                  </div>
+                  <div className="grid two">
+                    <label className="field"><span>JC market</span>
+                      <select value={l.jc_market ?? "1x2"} onChange={(e) => patchLeg(i, { jc_market: e.target.value as "1x2" | "handicap", jc_line: e.target.value === "handicap" ? l.jc_line ?? "" : null })}>
+                        <option value="1x2">胜平负 (1X2)</option><option value="handicap">让球胜平负 (JC handicap)</option>
+                      </select></label>
+                    {l.jc_market === "handicap" && <Field label="JC line for Team 1 (e.g. -1)" value={l.jc_line ?? ""} onChange={(v) => patchLeg(i, { jc_line: v })} />}
+                  </div>
+                  <label className="field"><span>Exact JC pick</span>
+                    <select value={l.jc_pick ?? ""} onChange={(e) => patchLeg(i, { jc_pick: (e.target.value || null) as Leg["jc_pick"] })}>
+                      <option value="">— select —</option>
+                      <option value="team1">{(l.team1 || "Team 1") + " win"}</option>
+                      <option value="draw">Draw</option>
+                      <option value="team2">{(l.team2 || "Team 2") + " win"}</option>
+                    </select></label>
                 </fieldset>
               ))}
             </div>
@@ -581,11 +657,11 @@ export default function App() {
 
           <section className="card">
             <h3>Crown hedge odds</h3>
-            <p className="hint">Each Crown bet must win <b>exactly</b> when the JC leg loses and lose exactly when it wins — no push, no half results. Supported: double chance, two-way moneyline, half-ball handicap (±0.5, ±1.5…). Whole and quarter handicap lines are not supported in this release.</p>
+            <p className="hint">Each Crown bet must win <b>exactly</b> on the outcomes where the JC pick loses (including the <b>draw</b>) and lose exactly where it wins — no push, no half results. Choose the market, the <b>team the Crown bet is on</b> and the line <b>with its sign as quoted for that team</b>; ORION never guesses the side from team names, favourites or "home/away". If the check shows NO VALID HEDGE, no stake is calculated.</p>
             <div className="grid three">
-              <OddsField label="Against leg 1" odds={q1} onChange={setQ1} />
-              <OddsField label="Against leg 2 (now)" odds={q2} onChange={setQ2} hint="Used as PROJECTED odds for the staged plan." />
-              <OddsField label="Leg 1 WIN at Crown (optional)" odds={u1} onChange={setU1}
+              <OddsField label="Against leg 1" odds={q1} onChange={setQ1} leg={legs[0]} />
+              <OddsField label="Against leg 2 (now)" odds={q2} onChange={setQ2} leg={legs[1]} hint="Used as PROJECTED odds for the staged plan." />
+              <OddsField label="Leg 1 WIN at Crown (optional)" odds={u1} onChange={setU1} leg={u1.market ? legs[0] : undefined} mode="same"
                 hint={settings?.crown_parlay_rules_confirmed ? "Enables a Crown 2-leg parlay hedge." : "Parlay hedge disabled until Crown parlay rules are confirmed in settings."} />
             </div>
           </section>

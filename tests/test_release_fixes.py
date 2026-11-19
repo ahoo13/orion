@@ -12,11 +12,12 @@ from orion.engine.settlement import HALF_WIN, settle_handicap
 from tests.oracle import SPACE, brute_force, random_case
 from tests.test_api import ACTUAL_100, REQ
 
-DC = {"format": "hk", "market": "double_chance"}
+DC = {"format": "hk", "market": "double_chance", "dc_kind": "team_or_draw"}
+HEDGE_TEAM = {1: "Team B", 2: "Team D"}  # the team that beats each JC leg's pick (see test_api.REQ)
 
 
-def odds(v, **kw):
-    return dict(DC, value=v, **kw)
+def odds(v, leg=1, **kw):
+    return dict(DC, value=v, team=HEDGE_TEAM[leg], **kw)
 
 
 def settle_body(**over):
@@ -100,7 +101,7 @@ class ActualLedgerIntegrity(Base):
         self.assertIn('"decimal_odds": "2"', row["details"])
         with_projected = self.c.post("/api/settle/preview", json=settle_body(crown_bets=[
             {"kind": "against_leg1", "stake": "854", "odds": odds("0.95")},
-            {"kind": "against_leg2", "stake": "1800", "odds": odds("0.90"), "placed_after_leg1": True},
+            {"kind": "against_leg2", "stake": "1800", "odds": odds("0.90", leg=2), "placed_after_leg1": True},
         ])).json()
         self.assertEqual(with_projected["final_pnl"], "-37.65")
 
@@ -191,7 +192,7 @@ class CanonicalMoney(Base):
     def test_rebate_rounded_once_from_exact_total(self):
         # Crown stakes 1 and 3 at 2.5%: exact 0.025 + 0.075 = 0.10. Summing rounded parts gives 0.11.
         bets = [{"kind": "against_leg1", "stake": "1", "odds": odds("0.95")},
-                {"kind": "against_leg2", "stake": "3", "odds": odds("0.90")}]
+                {"kind": "against_leg2", "stake": "3", "odds": odds("0.90", leg=2)}]
         row = self.c.post("/api/ledger/settle", json=settle_body(crown_bets=bets, leg1_result="L",
                                                                   leg2_result="L")).json()
         self.assertEqual(row["crown_rebate"], "0.10")
@@ -204,7 +205,7 @@ class CanonicalMoney(Base):
         stakes = {b["name"]: b["stake"] for b in plan["bets"]}
         rec = self.c.post("/api/settle/preview", json=settle_body(crown_bets=[
             {"kind": "against_leg1", "stake": stakes["Crown H1: against leg 1"], "odds": odds("0.95")},
-            {"kind": "against_leg2", "stake": stakes["Crown H2: against leg 2 (staged)"], "odds": odds("0.90"),
+            {"kind": "against_leg2", "stake": stakes["Crown H2: against leg 2 (staged)"], "odds": odds("0.90", leg=2),
              "placed_after_leg1": True}])).json()
         self.assertEqual(rec["final_pnl"], ww["net"])
         self.assertEqual(rec["crown_rebate"], ww["crown_rebate_total"])
@@ -253,8 +254,8 @@ class ParlayDisabled(Base):
         self.assertTrue(any("parlay" in b["name"] for b in j["plans"]["immediate"]["bets"]))
 
     def test_parlay_cannot_be_recorded_unconfirmed(self):
-        bets = [{"kind": "parlay", "stake": "947", "odds": odds("0.90"), "parlay_leg1_win_odds":
-                 {"value": "0.90", "format": "hk", "market": "moneyline"}}]
+        bets = [{"kind": "parlay", "stake": "947", "odds": odds("0.90", leg=2), "parlay_leg1_win_odds":
+                 {"value": "0.90", "format": "hk", "market": "moneyline", "team": "Team A"}}]
         r = self.c.post("/api/ledger/settle", json=settle_body(crown_bets=bets))
         self.assertEqual(r.status_code, 422)
 

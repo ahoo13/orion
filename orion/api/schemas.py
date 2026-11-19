@@ -21,7 +21,11 @@ class OddsIn(BaseModel):
     confirmed: bool = False
     # Required for every Crown quote (validated server-side).
     market: Optional[CrownMarket] = None
-    line: Optional[str] = None  # handicap line, e.g. "+0.5" / "-1.5"
+    line: Optional[str] = None  # handicap line AS QUOTED for `team`, with its sign, e.g. "+0.5"
+    # Hedge validation (mandatory): which team the Crown bet is ON, named exactly as on the JC
+    # ticket (handicap / moneyline / "<team> or draw"). Never inferred from home/away wording.
+    team: Optional[str] = None
+    dc_kind: Optional[Literal["team_or_draw", "either_team"]] = None  # double chance only
 
 
 class RebateIn(BaseModel):
@@ -50,8 +54,15 @@ class SettingsIn(BaseModel):
 
 class LegIn(BaseModel):
     match: str = ""
-    selection: str = ""
+    selection: str = ""  # free text, display only (never used to decide a hedge direction)
     jc_odds: str  # decimal
+    # Hedge validation (mandatory): the two teams exactly as the JC ticket lists them and the
+    # exact JC pick. margin = goals(team1) - goals(team2).
+    team1: str = ""
+    team2: str = ""
+    jc_market: Literal["1x2", "handicap"] = "1x2"
+    jc_line: Optional[str] = None  # JC 让球 line applied to team1 (signed whole number), handicap only
+    jc_pick: Optional[Literal["team1", "draw", "team2"]] = None
     odds_source: Literal["manual", "ocr", "import"] = "manual"
     odds_confirmed: bool = False
 
@@ -110,3 +121,9 @@ class LedgerIn(BaseModel):
     crown_rebate: str
     final_pnl: str
     note: str = ""
+
+
+class HedgeCheckRequest(BaseModel):
+    leg: LegIn
+    quote: OddsIn
+    mode: Literal["against", "same"] = "against"

@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from orion import __version__
 
 from . import ledger, service, storage
-from .schemas import LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
+from .schemas import HedgeCheckRequest, LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
 
 STARTUP_WARNINGS: list[str] = []
 log = logging.getLogger("orion")
@@ -131,6 +131,12 @@ def backups_download(name: str):
 @app.post("/api/plan")
 def plan(req: PlanRequest):
     return service.plan_all(req)
+
+
+@app.post("/api/hedge/check")
+def hedge_check(req: HedgeCheckRequest):
+    """Live validation for the UI: exact winning outcome sets of a JC leg and a Crown quote."""
+    return service.hedge_check(req.leg, req.quote, "Crown hedge", req.mode).to_dict()
 
 
 @app.post("/api/restage")

@@ -13,14 +13,17 @@ from fastapi.testclient import TestClient
 
 from tests.test_api import REQ
 
-DC = {"format": "decimal", "market": "double_chance"}
+DC = {"format": "decimal", "market": "double_chance", "dc_kind": "team_or_draw", "team": "Team B"}
+DC2 = dict(DC, team="Team D")  # against leg 2
 
 # User-supplied historical example (NOT a live quote): JC 2-leg 1088 @ 1.80 x 3.35, rebate 13%;
 # Crown against leg 1: 1513 @ decimal 2.07, rebate 2.5%; leg 1 lost, leg 2 not needed.
 USER_EXAMPLE = {
     "date": "2026-11-19", "description": "user historical example",
-    "legs": [{"match": "Leg 1", "selection": "JC pick", "jc_odds": "1.80"},
-             {"match": "Leg 2", "selection": "JC pick", "jc_odds": "3.35"}],
+    "legs": [{"match": "Leg 1", "selection": "JC pick", "jc_odds": "1.80",
+              "team1": "Team A", "team2": "Team B", "jc_pick": "team1"},
+             {"match": "Leg 2", "selection": "JC pick", "jc_odds": "3.35",
+              "team1": "Team C", "team2": "Team D", "jc_pick": "team1"}],
     "jc_stake": "1088",
     "crown_bets": [{"kind": "against_leg1", "stake": "1513", "odds": dict(DC, value="2.07")}],
     "leg1_result": "L", "leg2_result": "unsettled", "confirm_actual": True,
@@ -233,13 +236,13 @@ class EarlySettlement(Isolated):
         self.assertIn("awaiting leg 2", r.json()["detail"])
 
     def test_leg2_dependent_bet_blocks_early_settlement(self):
-        bets = USER_EXAMPLE["crown_bets"] + [{"kind": "against_leg2", "stake": "500", "odds": dict(DC, value="1.90")}]
+        bets = USER_EXAMPLE["crown_bets"] + [{"kind": "against_leg2", "stake": "500", "odds": dict(DC2, value="1.90")}]
         r = self.c.post("/api/ledger/settle", json=dict(USER_EXAMPLE, crown_bets=bets))
         self.assertEqual(r.status_code, 422)
         self.assertIn("depends on leg 2", r.json()["detail"])
 
     def test_no_second_hedge_after_leg1_loss(self):
-        bets = USER_EXAMPLE["crown_bets"] + [{"kind": "against_leg2", "stake": "500", "odds": dict(DC, value="1.90"),
+        bets = USER_EXAMPLE["crown_bets"] + [{"kind": "against_leg2", "stake": "500", "odds": dict(DC2, value="1.90"),
                                               "placed_after_leg1": True}]
         r = self.c.post("/api/ledger/settle", json=dict(USER_EXAMPLE, crown_bets=bets))
         self.assertEqual(r.status_code, 422)
