@@ -49,26 +49,9 @@ def db_path() -> Path:
 
 
 def _conn() -> sqlite3.Connection:
-    c = sqlite3.connect(db_path())
+    c = sqlite3.connect(db_path(), timeout=storage.BUSY_TIMEOUT)  # waits out ledger maintenance
     c.row_factory = sqlite3.Row
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS ledger (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            date TEXT NOT NULL, description TEXT, jc_total_stake TEXT, jc_rebate TEXT,
-            jc_actual_payment TEXT, crown_hedge_count INTEGER, crown_total_stake TEXT,
-            crown_rebate TEXT, final_pnl TEXT, note TEXT,
-            created_at TEXT DEFAULT (datetime('now')))"""
-    )
-    cols = {r[1] for r in c.execute("PRAGMA table_info(ledger)")}
-    if "entry_type" not in cols:  # migrate M2.0 databases
-        c.execute("ALTER TABLE ledger ADD COLUMN entry_type TEXT DEFAULT 'manual'")
-    if "details" not in cols:
-        c.execute("ALTER TABLE ledger ADD COLUMN details TEXT DEFAULT ''")
-    if "submission_id" not in cols:  # idempotent settlement submissions (V1.0 RC2)
-        c.execute("ALTER TABLE ledger ADD COLUMN submission_id TEXT")
-        c.execute("ALTER TABLE ledger ADD COLUMN submission_hash TEXT")
-    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ledger_submission ON ledger(submission_id) "
-              "WHERE submission_id IS NOT NULL")
+    storage.ensure_schema(c)
     return c
 
 
