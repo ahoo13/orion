@@ -12,12 +12,12 @@ scenarios where it was actually placed (used by staged hedging).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from itertools import product
 from typing import Iterable, Mapping, Optional, Sequence
 
 from .config import BookConfig
-from .money import ZERO, D, Number, money
+from .money import ENGINE_PREC, ZERO, D, Number, money
 from .settlement import PUSH, Settlement
 
 SEP = "|"
@@ -158,7 +158,14 @@ class Report:
         return "\n".join(lines)
 
 
-def evaluate(
+def evaluate(*args, **kwargs) -> "Report":
+    """Evaluate a fully-staked portfolio across every scenario (at ENGINE_PREC)."""
+    with localcontext() as ctx:
+        ctx.prec = ENGINE_PREC
+        return _evaluate(*args, **kwargs)
+
+
+def _evaluate(
     bets: Sequence[Bet],
     scenarios: Sequence[str],
     books: Mapping[str, BookConfig],

@@ -109,3 +109,25 @@ def maximin(
         raise LPError("infeasible (check budgets vs fixed stakes / min stakes)")
     _, x, profits = best
     return LPResult(min(profits), x, profits)
+
+
+def lp_max(rows: Sequence[Row], objective: Sequence[Fraction]) -> Optional[tuple[Fraction, list[Fraction]]]:
+    """General exact LP: maximise objective . v subject to a . v <= b for every row.
+
+    The caller guarantees the feasible region is bounded in the objective direction
+    and pointed (every variable has finite lower and upper bounds, or is bounded by
+    other rows). Returns (value, vertex) or None when infeasible. Ties are broken
+    deterministically by the lexicographically smallest vertex.
+    """
+    d = len(objective)
+    best: Optional[tuple[Fraction, list[Fraction]]] = None
+    for combo in combinations(range(len(rows)), d):
+        v = _solve([list(rows[i][0]) for i in combo], [rows[i][1] for i in combo])
+        if v is None:
+            continue
+        if any(sum(ai * vi for ai, vi in zip(r[0], v)) > r[1] for r in rows):
+            continue
+        val = sum(c * vi for c, vi in zip(objective, v))
+        if best is None or val > best[0] or (val == best[0] and v < best[1]):
+            best = (val, v)
+    return best

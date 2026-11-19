@@ -8,3 +8,4 @@ dist/
 .env
 data/
 .claude/
+*.tsbuildinfo

@@ -7,13 +7,17 @@ are entered manually (or, from M3, read from screenshots and confirmed by the us
 
 Status: **M0 + M1 (quantitative engine)** — v0.1.0. No web UI yet (M2).
 
-## Quick start
-
-Requires Python 3.10+. The engine has **no third-party dependencies**.
+## Quick start (MVP web app)
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+```
+Then open http://127.0.0.1:8000 (add `-Lan` to open it from a phone on the same Wi-Fi).
+`?example=1` loads test odds and calculates immediately.
+
+Tests (engine + API + end-to-end):
+```powershell
 python -m unittest discover -s tests -t . -v
-python -m examples.demo
 ```
 
 ## Layout
