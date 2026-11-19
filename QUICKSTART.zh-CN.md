@@ -10,6 +10,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithOcr
 ```
 程序会安装到 `%LOCALAPPDATA%\ORION\app`，并在桌面和开始菜单创建 **ORION** 与 **ORION (phone access)** 两个快捷方式。
 
+安装时会自动导入本文件夹中旧版（M2）的流水账 `data\orion.sqlite`（只读取、不修改原文件；已有记录的账本绝不覆盖）。
+如果 V1.0 RC1 已经创建了一个**空**账本，安装程序会提示；确认后运行 `install.ps1 -WithOcr -RecoverM2Ledger` 导入（空账本会先备份）。
+
 ## 2. 启动
 - **只在本电脑使用**：双击桌面 **ORION**，浏览器自动打开 **http://127.0.0.1:8000**。
 - **手机同一 Wi-Fi 使用**：双击 **ORION (phone access)**。黑色窗口里会显示手机链接
@@ -17,6 +20,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithOcr
   - 首次使用时 Windows 可能弹出防火墙提示：只勾选 **专用网络**，点"允许访问"。不要勾选公用网络。
   - 访问密钥每次启动都会更换；请勿分享。
 - 关闭黑色窗口即停止 ORION。
+- 如果 ORION 已在运行，再次启动会提示当前是"仅本机"还是"手机访问"模式；要切换模式，先关闭原来的 ORION 窗口，再启动另一个快捷方式。
 
 ## 3. 使用流程
 1. （可选）**截图导入**：上传竞彩/皇冠截图 → 为每个识别值选择用途 → 对照截图核对并打勾 → "Apply"。
