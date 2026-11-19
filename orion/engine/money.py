@@ -12,6 +12,10 @@ from typing import Union
 Number = Union[Decimal, int, str, Fraction]
 
 CENT = Decimal("0.01")
+# Working precision for engine arithmetic (evaluate/optimize). Products of user-entered
+# terminating decimals stay exact well below this, so the Decimal evaluator and the exact
+# Fraction solver agree. Python's default (28 digits) silently rounded long products.
+ENGINE_PREC = 80
 ZERO = Decimal(0)
 ONE = Decimal(1)
 

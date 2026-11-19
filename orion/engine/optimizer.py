@@ -3,28 +3,31 @@
 Objective order (strict, lexicographic, all on EXACT rational values):
   1. maximise worst-case net profit over every scenario,
   2. prefer stakes ending in the book's preferred digit -- only among solutions
-     within ``ending_tolerance`` of the best worst case (default 0 = exact ties only),
+     within ``ending_tolerance`` of the best worst case (default 0 = exact ties only);
+     measured as the number of positive stakes that actually end in the digit,
   3. maximise the sum (equivalently the mean) of scenario profits,
   4. minimise capital.
+Candidates from every preferred-ending lattice (and the plain grid) are compared on
+the COMPLETE key (endings, worst case, total profit, -capital) among eligible ones.
 
 Every stake is restricted to its book's increment grid (``k * increment``) and every
 book budget is enforced. The integer problem is solved EXACTLY by branch-and-bound
 over the LP relaxation (``lp.lp_max``, Fraction arithmetic); the old "round the
 continuous optimum and search a neighbourhood" heuristic missed grid optima (see
-tests/test_optimizer_exact.py) and is no longer used for decisions.
+tests/test_release_fixes.py) and is no longer used for decisions.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from itertools import combinations
 from typing import Mapping, Optional, Sequence
 
 from .config import BookConfig
 from .lp import lp_max, maximin
-from .money import ZERO, D, F, Number, ends_with
+from .money import ENGINE_PREC, ZERO, D, F, Number, ends_with
 from .portfolio import Bet, Report, evaluate
 
 
@@ -132,7 +135,14 @@ def _lattice(cfg: BookConfig, b: Bet, cap: Optional[Decimal], digit: Optional[in
     return _Lattice(step, offset, k_lo, k_hi)
 
 
-def optimize(
+def optimize(*args, **kwargs) -> OptimizeResult:
+    """Exact optimizer entry point; all Decimal work runs at ENGINE_PREC."""
+    with localcontext() as ctx:
+        ctx.prec = ENGINE_PREC
+        return _optimize(*args, **kwargs)
+
+
+def _optimize(
     bets: Sequence[Bet],
     scenarios: Sequence[str],
     books: Mapping[str, BookConfig],
@@ -185,7 +195,7 @@ def optimize(
         lo = [l.k_lo for l in lat]
         hi = [l.k_hi for l in lat]
         if n == 0:
-            return min(fp), []
+            return min(fp), sum(fp), Fraction(0), []
         # phase 1: max z
         rows1 = [(tuple(-x for x in c) + (Fraction(1),), f) for c, f in zip(cp, fp)]
         rows1 += [(tuple(a) + (Fraction(0),), cap) for a, cap in grows]
@@ -211,7 +221,20 @@ def optimize(
         rows3 = rows2 + [(tuple(-x for x in obj2), -s_star)]
         obj3 = [-l.step for l in lat]
         r3 = _bnb(rows3, obj3, n, lo, hi)
-        return z, [int(k) for k in r3[1][:n]]
+        k = [int(v) for v in r3[1][:n]]
+        x = [l.step * kj + l.offset for l, kj in zip(lat, k)]
+        total = sum(c0 + sum(cj * xj for cj, xj in zip(c, x)) for c0, c in zip(const, coef))
+        return z, total, sum(x, Fraction(0)), x
+
+    def endings(x) -> int:
+        return sum(1 for b, xj in zip(var, x)
+                   if books[b.book].preferred_ending is not None and xj > 0
+                   and ends_with(D(xj), books[b.book].preferred_ending))
+
+    def full_key(r):
+        """Complete documented lexicographic key: endings, worst case, total profit, -capital."""
+        z, total, capital, x = r
+        return (endings(x), z, total, -capital)
 
     base = []
     for b in var:
@@ -221,10 +244,13 @@ def optimize(
         base.append(lat)
     best_base = solve(base)
     z_star = best_base[0]
-    chosen_lat, chosen = base, best_base
+    chosen = best_base
+    best_key = full_key(best_base)  # the plain grid is always eligible (z = z*)
 
+    # Every solution whose positive stakes end in the digit for subset S lies on lattice S,
+    # and each lattice's solve() is lexicographically optimal on it, so comparing the full
+    # key over all lattices is exact.
     pref = [j for j, b in enumerate(var) if books[b.book].preferred_ending is not None]
-    best_key = (0, z_star)
     for size in range(len(pref), 0, -1):
         for subset in combinations(pref, size):
             lat = list(base)
@@ -238,13 +264,13 @@ def optimize(
             if not ok:
                 continue
             r = solve(lat, floor_value=z_star - tol)
-            if r is None:
+            if r is None or r[0] < z_star - tol:
                 continue
-            key = (size, r[0])
+            key = full_key(r)
             if key > best_key:
-                best_key, chosen_lat, chosen = key, lat, r
+                best_key, chosen = key, r
 
-    stakes = {b.name: D(l.step * k + l.offset) for b, l, k in zip(var, chosen_lat, chosen[1])}
+    stakes = {b.name: D(xj) for b, xj in zip(var, chosen[3])}
     stakes.update({b.name: b.stake for b in fixed})
 
     notes = []

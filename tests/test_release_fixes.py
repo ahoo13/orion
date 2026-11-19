@@ -259,5 +259,148 @@ class ParlayDisabled(Base):
         self.assertEqual(r.status_code, 422)
 
 
+# ================================================================ second Codex review (8f4d540)
+class SpaPathTraversal(Base):
+    """Finding 1: the SPA catch-all must never serve files outside web/dist."""
+    ATTACKS = [
+        "/%2e%2e/%2e%2e/pyproject.toml", "/%2e%2e/pyproject.toml", "/..%2f..%2fpyproject.toml",
+        "/%2e%2e%5c%2e%2e%5cpyproject.toml", "/%2E%2E/%2E%2E/orion/api/main.py",
+        "/assets/%2e%2e/%2e%2e/%2e%2e/pyproject.toml", "/%2e%2e/%2e%2e/data/orion.sqlite",
+        "/C:%5cWindows%5cwin.ini", "/%2fetc%2fpasswd", "/x/%2e%2e/%2e%2e/%2e%2e/README.md",
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from orion.api.main import DIST
+        if not (DIST / "index.html").exists():
+            raise unittest.SkipTest("web/dist not built")
+
+    def test_encoded_traversal_rejected(self):
+        for p in self.ATTACKS:
+            with self.subTest(path=p):
+                r = self.c.get(p)
+                self.assertNotIn("[project]", r.text)
+                self.assertNotIn("FastAPI", r.text)
+                self.assertNotIn("# ORION", r.text)
+                self.assertIn(r.status_code, (404, 200))
+                if r.status_code == 200:  # only the SPA shell may come back
+                    self.assertIn('<div id="root">', r.text)
+
+    def test_dist_file_helper(self):
+        from fastapi import HTTPException
+        from orion.api.main import DIST, dist_file
+        for p in ("../pyproject.toml", "..\\..\\pyproject.toml", "../../orion/api/main.py",
+                  "C:\\Windows\\win.ini", "/etc/passwd", "assets/../../README.md", "a\x00b"):
+            with self.subTest(path=p):
+                with self.assertRaises(HTTPException) as cm:
+                    dist_file(DIST, p)
+                self.assertEqual(cm.exception.status_code, 404)
+        self.assertEqual(dist_file(DIST, "index.html"), (DIST / "index.html").resolve())
+        self.assertIsNone(dist_file(DIST, "no-such-file.js"))
+
+    def test_spa_and_assets_still_served(self):
+        r = self.c.get("/")
+        self.assertIn('<div id="root">', r.text)
+        js = r.text.split('src="')[1].split('"')[0]
+        self.assertEqual(self.c.get(js).status_code, 200)
+        self.assertIn('<div id="root">', self.c.get("/some/client/route").text)
+
+
+class CappedPayoutConsistency(Base):
+    """Finding 2: JC 1002 with cap 3000 used to fail the solver self-check (HTTP 500)."""
+
+    def test_reported_case(self):
+        r = self.c.post("/api/plan", json=dict(REQ, jc_stake="1002", settings={"jc_payout_cap": "3000"}))
+        self.assertEqual(r.status_code, 200, r.text)
+        j = r.json()
+        self.assertEqual(j["jc"]["winning_payout"], "3000.00")
+        from orion.api.schemas import PlanRequest
+        from orion.api.service import ALL, books_from, build_jc
+        from orion.engine.portfolio import evaluate
+        req = PlanRequest(**dict(REQ, jc_stake="1002", settings={"jc_payout_cap": "3000"}))
+        books = books_from(req.settings)
+        acc = build_jc(req, books)
+        exact = evaluate([acc], ALL, books)
+        for k, p in j["plans"].items():
+            self.assertEqual(p["outcomes"][0]["jc_payout"], "3000.00")
+            for o in p["outcomes"]:
+                # each figure is rounded ONCE from its exact value, so the rounded parts may
+                # differ from the rounded net by at most 1.5 cents (three half-cent roundings)
+                self.assertLessEqual(abs(D(o["net"]) - (D(o["payouts"]) - D(o["turnover"]) + D(o["rebates"]))),
+                                     D("0.015"))
+        for o, r in zip(j["plans"]["no_hedge"]["outcomes"], exact.scenarios):
+            self.assertEqual(o["net"], str(r.net.quantize(D("0.01"))))  # same number as the engine
+
+    def test_nearby_non_terminating_ratios(self):
+        from orion.api.service import capped_return_per_unit
+        for stake in ("998", "1002", "1004", "1006", "1994", "2998"):
+            for cap in ("3000", "2999.99", "1234.57", "2000"):
+                with self.subTest(stake=stake, cap=cap):
+                    body = dict(REQ, jc_stake=stake, settings={"jc_payout_cap": cap})
+                    r = self.c.post("/api/plan", json=body)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    rpu = capped_return_per_unit(D(cap), D(stake))
+                    paid = D(stake) * rpu
+                    self.assertLessEqual(paid, D(cap))                    # never above the cap
+                    self.assertLess(D(cap) - paid, D(stake) * D("1e-10"))  # documented shortfall bound
+                    ww = r.json()["plans"]["no_hedge"]["outcomes"][0]
+                    self.assertEqual(ww["jc_payout"], str(paid.quantize(D("0.01"))))
+
+    def test_engine_self_check_agrees_on_capped_ticket(self):
+        from orion.api.service import books_from, build_jc, ALL
+        from orion.api.schemas import PlanRequest
+        req = PlanRequest(**dict(REQ, jc_stake="1002", settings={"jc_payout_cap": "3000"}))
+        books = books_from(req.settings)
+        acc = build_jc(req, books)
+        h = single("h", books["CROWN"], D("1.95"), SPACE, 0, selection_map(("W", "L"), ["L"]))
+        res = optimize([acc, h], ALL, books)  # raises RuntimeError if exact != Decimal
+        self.assertEqual(res.report.min_profit, res.strict_best_min_profit)
+
+
+class PreferredEndingFullKey(unittest.TestCase):
+    """Finding 4: compare the complete objective across preferred-ending subsets."""
+
+    def test_codex_case(self):
+        from orion.engine.config import BookConfig
+        from orion.engine.odds import OddsFormat
+        from orion.engine.portfolio import Bet, Outcome
+        from orion.engine.rebate import NO_REBATE
+        from orion.engine.settlement import LOSS, WIN
+        book = BookConfig("CROWN", NO_REBATE, D(3), D(1), 3, OddsFormat.DECIMAL)
+
+        def bet(name, o):
+            return Bet(name, "CROWN", D(o), {"A": Outcome(D(0), LOSS), "B": Outcome(D(o), WIN)},
+                       placed_in=frozenset({"B"}))
+        res = optimize([bet("b1", 2), bet("b2", 3)], ["A", "B"], {"CROWN": book})
+        self.assertEqual((res.stakes["b1"], res.stakes["b2"]), (D(0), D(3)))
+        self.assertEqual([s.net for s in res.report.scenarios], [D(0), D(6)])
+
+    def test_full_key_matches_brute_force(self):
+        # exhaustive check of the complete lexicographic key on small grids with ending preference
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                bets, sc, books = random_case(seed, 2, 30)
+                books = dict(books)
+                books["CROWN"] = books["CROWN"].with_(preferred_ending=3)
+                res = optimize(bets, sc, books)
+                var = [b for b in bets if b.stake is None]
+                fixed = [b for b in bets if b.stake is not None]
+                best = None
+                for s1 in range(31):
+                    for s2 in range(31 - s1):
+                        st = (D(s1), D(s2))
+                        prof = [sum((f.stake * f.net_per_unit(x, books[f.book]) for f in fixed), D(0))
+                                + sum((s * b.net_per_unit(x, books[b.book]) for b, s in zip(var, st)), D(0))
+                                for x in sc]
+                        key = (min(prof), sum(1 for s in st if s > 0 and int(s) % 10 == 3), sum(prof), -sum(st))
+                        best = key if best is None or key > best else best
+                got = res.report
+                got_stakes = tuple(res.stakes[b.name] for b in var)
+                got_key = (got.min_profit, sum(1 for s in got_stakes if s > 0 and int(s) % 10 == 3),
+                           sum((r.net for r in got.scenarios), D(0)), -sum(got_stakes))
+                self.assertEqual(got_key, best)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,12 +8,12 @@ exact Decimal total -- never from sums of rounded parts.
 from __future__ import annotations
 
 import re
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, localcontext
 from typing import Optional
 
 from orion.engine.config import CROWN, JC, BookConfig
 from orion.engine.markets import WIN_LOSE, accumulator, selection_map, single
-from orion.engine.money import ZERO, D, money
+from orion.engine.money import ENGINE_PREC, ZERO, D, money
 from orion.engine.odds import OddsFormat, to_decimal_odds
 from orion.engine.optimizer import BudgetError, optimize
 from orion.engine.portfolio import Bet, Outcome, Report, ScenarioSpace, evaluate
@@ -144,10 +144,25 @@ def build_jc(req, books, check_budget: bool = True) -> Bet:
         c = _num(cap, "JC payout cap")
         if c <= 0:
             raise InputError("JC payout cap must be a positive amount (leave blank for no cap)")
+        capped = capped_return_per_unit(c, stake)
         for k, out in acc.outcomes.items():
             if out.returned_per_unit * stake > c:
-                acc.outcomes[k] = Outcome(c / stake, out.settlement)
+                acc.outcomes[k] = Outcome(capped, out.settlement)
     return acc
+
+
+CAP_QUANTUM = Decimal("1e-10")
+
+
+def capped_return_per_unit(cap: Decimal, stake: Decimal) -> Decimal:
+    """Capped-payout model (single source of truth for every view and the optimizer).
+
+    The per-unit return is cap/stake FLOORED to 10 decimal places. cap/stake is often
+    non-terminating (3000/1002); flooring makes stake * return an exact, short Decimal,
+    so the exact (Fraction) solver, the Decimal evaluator, the UI and the ledger all see
+    the same number, and the capped payout never exceeds the cap (shortfall < stake*1e-10).
+    """
+    return (cap / stake).quantize(CAP_QUANTUM, rounding=ROUND_DOWN)
 
 
 def _optimize(bets, scenarios, books):
@@ -172,7 +187,14 @@ def _bet_view(b: Bet, stake: Decimal, odds_source: str) -> dict:
 
 
 def _outcome_exact(bets, stakes, books, sc: str) -> dict:
-    """Canonical exact settlement of one scenario (shared by plan views and the ledger)."""
+    """Canonical exact settlement of one scenario (shared by plan views and the ledger).
+    Runs at the engine's working precision so it agrees exactly with engine.evaluate."""
+    with localcontext() as ctx:
+        ctx.prec = ENGINE_PREC
+        return _outcome_exact_impl(bets, stakes, books, sc)
+
+
+def _outcome_exact_impl(bets, stakes, books, sc: str) -> dict:
     jc_payout = jc_rebate = cr_payout = cr_rebate = cr_stake = upfront = turnover = ZERO
     lines = []
     for b in bets:
@@ -451,7 +473,7 @@ def _assumptions(st: SettingsIn) -> list[str]:
         "Crown parlay hedges: " + ("enabled (rules confirmed)." if st.crown_parlay_rules_confirmed
                                    else "disabled until the Crown accumulator rules are confirmed."),
         f"JC combined-odds rounding: {st.jc_odds_rounding}; JC payout cap: {st.jc_payout_cap or 'none'} "
-        "(official JC rules not assumed).",
+        "(official JC rules not assumed; a capped ticket pays stake x floor(cap/stake, 10 dp), never above the cap).",
         "Rebates are counted once, in net profit. 'Actual payment' is display only. Plans are SIMULATIONS; "
         "only confirmed settled transactions are recorded as actual.",
     ]

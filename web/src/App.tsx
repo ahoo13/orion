@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api, cents, fracToPct, fromCents, pctToFrac,
   CrownBetIn, CrownBetKind, CrownMarket, LedgerRow, OddsFormat, OddsIn, OutcomeView, PlanRequest, PlanResponse,
   PlanView, SettleRequest, SettleResult, Settings,
 } from "./api";
 import { fingerprint, isFresh } from "./stale";
+import { LatestGate, runLatest } from "./latest";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
 const PLAN_TABS: { key: PlanKey; label: string }[] = [
@@ -200,16 +201,28 @@ function Restage({ req, staged, onActual }: { req: PlanRequest; staged: PlanView
   const [err, setErr] = useState("");
   const inputs = { req, h1Stake, result, actual: result === "W" ? actual : null };
   const fresh = out !== null && isFresh(out.fp, inputs);
+  // Latest inputs, read AFTER the request resolves; the gate drops superseded/unmounted responses.
+  const currentFp = useRef(fingerprint(inputs));
+  currentFp.current = fingerprint(inputs);
+  const gate = useRef(new LatestGate());
+  useEffect(() => {
+    gate.current = new LatestGate(); // fresh gate per mount (StrictMode remounts in dev)
+    return () => gate.current.dispose();
+  }, []);
   useEffect(() => { setH1(h1); }, [staged]);
   useEffect(() => { if (!fresh) onActual(null); }, [fresh]);
   const run = async () => {
     setErr(""); setOut(null); onActual(null);
-    try {
-      const plan = await api.restage({ ...req, h1_stake: h1Stake, leg1_result: result, actual_crown_against_leg2: result === "W" ? actual : null });
-      setOut({ fp: fingerprint(inputs), plan });
-      const h2 = plan.bets.find((b) => b.name.includes("H2"));
-      onActual(result === "W" && h2 ? { stake: h2.stake, odds: actual } : null);
-    } catch (e) { setErr((e as Error).message); }
+    const sent = { ...inputs };            // snapshot of exactly what is being sent
+    const sentFp = fingerprint(sent);
+    await runLatest(gate.current, sentFp, () => currentFp.current,
+      () => api.restage({ ...sent.req, h1_stake: sent.h1Stake, leg1_result: sent.result, actual_crown_against_leg2: sent.actual }),
+      (plan) => {
+        setOut({ fp: sentFp, plan });
+        const h2 = plan.bets.find((b) => b.name.includes("H2"));
+        onActual(sent.result === "W" && h2 && sent.actual ? { stake: h2.stake, odds: sent.actual } : null);
+      },
+      (e) => setErr((e as Error).message));
   };
   return (
     <section className="card">
