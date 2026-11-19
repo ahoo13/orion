@@ -1,0 +1,117 @@
+// Types mirror orion/api/schemas.py. All numbers are strings (exact decimals).
+
+export type OddsFormat = "decimal" | "hk";
+export interface OddsIn { value: string; format: OddsFormat; source?: "manual" | "ocr" | "import" }
+export interface RebateIn {
+  rate: string;
+  eligibility: "all" | "loss_only" | "win_only" | "none";
+  include_push: boolean;
+  timing: "upfront" | "on_settlement";
+}
+export interface Settings {
+  jc_rebate: RebateIn;
+  crown_rebate: RebateIn;
+  jc_rebate_confirmed: boolean;
+  jc_budget: string;
+  crown_budget: string;
+  jc_increment: string;
+  crown_increment: string;
+  prefer_crown_ending_3: boolean;
+  jc_odds_rounding: "none" | "round2" | "floor2";
+  jc_payout_cap: string | null;
+}
+export interface Leg { match: string; selection: string; jc_odds: string }
+export interface PlanRequest {
+  legs: Leg[];
+  jc_stake: string;
+  crown_against_leg1: OddsIn;
+  crown_against_leg2: OddsIn;
+  crown_leg1_win: OddsIn | null;
+  settings: Settings;
+}
+export interface BetView {
+  name: string; book: string; kind: string; odds: string; odds_source: string;
+  stake: string; conditional: boolean; condition: string; winning_payout: string;
+}
+export interface CrownLine { name: string; placed: boolean; stake: string; payout: string; rebate: string; result: string }
+export interface OutcomeView {
+  key: string; label: string; jc_payout: string; jc_rebate: string; crown: CrownLine[];
+  turnover: string; net_cash_cost: string; payouts: string; rebates: string; net: string; roi_pct: string;
+}
+export interface Summary {
+  jc_gross_stake: string; jc_rebate_nominal: string; jc_actual_payment: string; jc_winning_payout: string;
+  crown_total_stake: string; crown_rebate_nominal: string; crown_hedge_count: number;
+  total_turnover: string; best: string; worst: string; worst_case_loss: string;
+  roi_min_pct: string; roi_max_pct: string; no_loss: boolean; label: string;
+}
+export interface PlanView {
+  name: string; bets: BetView[]; outcomes: OutcomeView[]; summary: Summary;
+  warnings: string[]; notes: string[]; actual_odds_used?: string | null;
+}
+export interface PlanResponse {
+  jc: { combined_odds: string; gross_stake: string; rebate: string; actual_payment: string; winning_payout: string };
+  plans: Record<"no_hedge" | "immediate" | "staged", PlanView>;
+  recommended: "no_hedge" | "immediate" | "staged";
+  recommendation_note: string;
+  assumptions: string[];
+}
+export interface LedgerRow {
+  id: number; date: string; description: string; jc_total_stake: string; jc_rebate: string;
+  jc_actual_payment: string; crown_hedge_count: number; crown_total_stake: string;
+  crown_rebate: string; final_pnl: string; note: string; created_at: string;
+}
+
+async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const d = (j as { detail?: unknown }).detail;
+    throw new Error(typeof d === "string" ? d : JSON.stringify(d ?? r.statusText));
+  }
+  return j as T;
+}
+
+export const api = {
+  defaults: () => call<Settings>("GET", "/api/defaults"),
+  plan: (req: PlanRequest) => call<PlanResponse>("POST", "/api/plan", req),
+  restage: (req: PlanRequest & { h1_stake: string; leg1_result: "W" | "L"; actual_crown_against_leg2: OddsIn | null }) =>
+    call<PlanView>("POST", "/api/restage", req),
+  ledger: () => call<LedgerRow[]>("GET", "/api/ledger"),
+  addLedger: (e: Omit<LedgerRow, "id" | "created_at">) => call<LedgerRow>("POST", "/api/ledger", e),
+  delLedger: (id: number) => call<unknown>("DELETE", `/api/ledger/${id}`),
+};
+
+// Exact helpers for 2-dp money strings (BigInt cents) and percent <-> fraction strings.
+export function cents(s: string): bigint {
+  const m = /^(-)?(\d+)(?:\.(\d{1,2}))?$/.exec(s.trim());
+  if (!m) throw new Error(`bad money ${s}`);
+  const v = BigInt(m[2]) * 100n + BigInt((m[3] ?? "").padEnd(2, "0") || "0");
+  return m[1] ? -v : v;
+}
+export function fromCents(c: bigint): string {
+  const neg = c < 0n;
+  const a = neg ? -c : c;
+  return `${neg ? "-" : ""}${a / 100n}.${(a % 100n).toString().padStart(2, "0")}`;
+}
+export function pctToFrac(p: string): string {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(p.trim());
+  if (!m) throw new Error(`Rebate % must be a number, got "${p}"`);
+  const digits = (m[1] + (m[2] ?? "")).replace(/^0+(?=\d)/, "");
+  const scale = (m[2] ?? "").length + 2;
+  const padded = digits.padStart(scale + 1, "0");
+  const intPart = padded.slice(0, padded.length - scale);
+  const frac = padded.slice(padded.length - scale).replace(/0+$/, "");
+  return frac ? `${intPart}.${frac}` : intPart;
+}
+export function fracToPct(f: string): string {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(f.trim());
+  if (!m) return f;
+  const frac = (m[2] ?? "").padEnd(2, "0");
+  const intPart = (m[1] + frac.slice(0, 2)).replace(/^0+(?=\d)/, "");
+  const rest = frac.slice(2).replace(/0+$/, "");
+  return rest ? `${intPart}.${rest}` : intPart;
+}
