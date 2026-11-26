@@ -55,14 +55,20 @@ def _odds(v) -> Optional[str]:
     return str(d.quantize(Decimal("0.01"))) if d.is_finite() and d > 1 else None
 
 
+def _required_list(obj, key: str) -> list:
+    if not isinstance(obj, dict) or not isinstance(obj.get(key), list):
+        raise ValueError(f"invalid JC response: {key} must be a list")
+    return obj[key]
+
+
 def parse(sport: str, payload: dict) -> dict:
     """Normalise one API response. Raises ValueError on an unexpected schema."""
     if not payload.get("success") or "value" not in payload:
         raise ValueError(f"source reported failure: {payload.get('errorCode')} {payload.get('errorMessage')}")
     value = payload["value"]
     fixtures = []
-    for day in value.get("matchInfoList", []):
-        for m in day.get("subMatchList", []):
+    for day in _required_list(value, "matchInfoList"):
+        for m in _required_list(day, "subMatchList"):
             pools = {p.get("poolCode", "").upper(): p for p in m.get("poolList", [])}
             markets = []
             for code, (kind, picks) in MARKETS[sport].items():

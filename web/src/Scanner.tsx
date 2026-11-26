@@ -1,20 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { isOffered, quoteDeadline, refreshPicks } from "./scannerFreshness";
+import type { Sport, Sel, Market, Fixture, Feed, Crown, Slip } from "./scannerFreshness";
 import { fingerprint } from "./stale";
 import { fracToPct, pctToFrac } from "./api";
 
 // ---------------------------------------------------------------- types (mirror orion/api/workstation.py)
-type Sport = "football" | "basketball";
-type Pick = "team1" | "draw" | "team2" | "over" | "under";
-interface Sel { key: string; pick: Pick; label: string; odds: string }
-interface Market { code: string; kind: "1x2" | "handicap" | "total"; line: string | null; selections: Sel[]; single: boolean; parlay: boolean; updated: string }
-interface Fixture { id: string; sport: Sport; num: string; league: string; kickoff: string; home: string; away: string; status: string; markets: Market[]; single: boolean; parlay: boolean }
-interface Feed { fixtures: Fixture[]; source_updated: string | null; status: string; error: string | null; fetched_at: string | null; checked_at: string | null; source: string; count: number }
-interface Crown {
-  market: "double_chance" | "handicap" | "moneyline" | "total" | null; team: string | null; line: string | null;
-  dc_kind: "team_or_draw" | "either_team" | null; side: "over" | "under" | null; value: string; format: "hk" | "decimal";
-  source: "manual"; confirmed: boolean; entered_at: string | null;
-}
-interface Slip { fixture: Fixture; code: string; pick: Pick; crown: Crown; oddsAtPick: string }
 interface Rebate { rate: string; eligibility: string; include_push: boolean; timing: string }
 interface WsSettings {
   jc_single_football: Rebate; jc_parlay_football: Rebate; jc_single_basketball: Rebate; jc_parlay_basketball: Rebate;
@@ -182,8 +172,10 @@ function SettingsBox({ st, set }: { st: WsSettings; set: (s: WsSettings) => void
 export default function Scanner() {
   const [sport, setSport] = useState<Sport>("football");
   const [feeds, setFeeds] = useState<Partial<Record<Sport, Feed>>>({});
-  const [feedErr, setFeedErr] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [feedErrors, setFeedErrors] = useState<Partial<Record<Sport, string>>>({});
+  const [pending, setPending] = useState<Partial<Record<Sport, boolean>>>({});
+  const feedSeq = useRef({ football: 0, basketball: 0 });
+  const loading = pending[sport];
   const [slip, setSlip] = useState<Slip[]>([]);
   const [st, setSt] = useState<WsSettings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -197,10 +189,22 @@ export default function Scanner() {
   useEffect(() => { j<WsSettings>("GET", "/api/workstation/settings").then(setSt).catch((e) => setRankErr(String(e))); }, []);
 
   const load = async (s: Sport, refresh: boolean) => {
-    setLoading(true); setFeedErr("");
-    try { const f = await j<Feed>("GET", `/api/jc/${s}?refresh=${refresh}`); setFeeds((x) => ({ ...x, [s]: f })); }
-    catch (e) { setFeedErr((e as Error).message); }
-    finally { setLoading(false); }
+    const id = ++feedSeq.current[s];
+    setPending((x) => ({ ...x, [s]: true }));
+    try {
+      const feed = await j<Feed>("GET", `/api/jc/${s}?refresh=${refresh}`);
+      if (feedSeq.current[s] !== id) return;
+      setFeedErrors((x) => ({ ...x, [s]: "" }));
+      setFeeds((x) => ({ ...x, [s]: feed }));
+      setSlip((cur) => refreshPicks(cur, s, feed));
+    } catch (e) {
+      if (feedSeq.current[s] !== id) return;
+      const error = (e as Error).message;
+      setFeedErrors((x) => ({ ...x, [s]: error }));
+      setFeeds((x) => x[s] ? { ...x, [s]: { ...x[s], status: "stale", error } } : x);
+    } finally {
+      if (feedSeq.current[s] === id) setPending((x) => ({ ...x, [s]: false }));
+    }
   };
   useEffect(() => { load("football", false); load("basketball", false); }, []);
   useEffect(() => {  // automatic refresh of BOTH sports (selected legs may be in either)
@@ -209,16 +213,6 @@ export default function Scanner() {
     const t = setInterval(() => { load("football", true); load("basketball", true); }, sec * 1000);
     return () => clearInterval(t);
   }, [st?.auto_refresh_sec]);
-
-  // keep selected legs pointing at the LATEST fixture data (odds/lines/eligibility refresh into the slip)
-  useEffect(() => {
-    setSlip((cur) => cur.map((s) => {
-      const f = feeds[s.fixture.sport]?.fixtures.find((x) => x.id === s.fixture.id);
-      if (!f) return s;
-      const m = f.markets.find((x) => x.code === s.code);
-      return m && m.selections.some((x) => x.pick === s.pick) ? { ...s, fixture: f } : s;
-    }));
-  }, [feeds]);
 
   const togglePick = (f: Fixture, m: Market, sel: Sel) => {
     setSlip((cur) => {
@@ -229,10 +223,33 @@ export default function Scanner() {
     });
   };
 
-  const req = useMemo(() => (st ? {
-    legs: slip.map((s) => legPayload(s, feeds[s.fixture.sport]?.status ?? "unavailable")),
+  // Wake at the earliest quote deadline, also rechecking on resume from a background tab.
+  const [, tick] = useState(0);
+  const now = Date.now();
+  const maxAge = st?.crown_quote_max_age_min ?? 0;
+  const deadlines = slip.map((s) => quoteDeadline(s.crown, maxAge));
+  const nextExpiry = Math.min(...deadlines.filter((d) => d > now));
+  useEffect(() => {
+    const wake = () => tick((n) => n + 1);
+    const timer = Number.isFinite(nextExpiry) ? window.setTimeout(wake, Math.max(0, nextExpiry - Date.now())) : undefined;
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [nextExpiry]);
+
+  const blocked = slip.map((s, i) => {
+    if (feeds[s.fixture.sport]?.status !== "ok") return "竞彩数据待刷新，该选项暂停计算";
+    if (deadlines[i] <= now) return "皇冠报价已过期，请重新核对并输入赔率";
+    return "";
+  });
+  const req = st ? {
+    legs: slip.filter((_, i) => !blocked[i]).map((s) => legPayload(s, "ok")),
     settings: st,
-  } : null), [slip, st, feeds]);
+  } : null;
   const reqFp = req ? fingerprint(req) : "";
 
   // AUTOMATIC recalculation on any change of picks, odds, quotes or settings; old results are hidden immediately
@@ -271,7 +288,7 @@ export default function Scanner() {
           </div>
         </div>
         {feed && <p className={`hint feed-${feed.status}`}>Source: {feed.source} · status <b>{feed.status.toUpperCase()}</b> · JC last update {feed.source_updated ?? "—"} · fetched {ago(feed.fetched_at)}{feed.error ? ` · error: ${feed.error}` : ""}</p>}
-        {feedErr && <div className="error">{feedErr}</div>}
+        {feedErrors[sport] && <div className="error">{feedErrors[sport]}</div>}
         <div className="table-wrap">
           <table className="bets fixtures">
             <thead><tr><th>No.</th><th>League</th><th>Kickoff (BJT)</th><th>Home vs Away</th><th>Ticket</th>{sport === "football" ? <><th>胜平负 1X2</th><th>让球 Handicap</th></> : <><th>胜负 Winner</th><th>让分 Spread</th><th>大小分 Total</th></>}</tr></thead>
@@ -290,7 +307,7 @@ export default function Scanner() {
                           {m.line && <span className="line-tag">{m.line}</span>}
                           {m.selections.map((sel) => {
                             const on = slip.some((s) => s.fixture.id === f.id && s.code === code && s.pick === sel.pick);
-                            return <button key={sel.key} className={`odd ${on ? "on" : ""}`} title={`${sel.label} · updated ${m.updated}`} onClick={() => togglePick(f, m, sel)}>{sel.label} <b>{sel.odds}</b></button>;
+                            return <button key={sel.key} disabled={feed?.status !== "ok" || !isOffered(f, m)} className={`odd ${on ? "on" : ""}`} title={`${sel.label} · updated ${m.updated}`} onClick={() => togglePick(f, m, sel)}>{sel.label} <b>{sel.odds}</b></button>;
                           })}
                           <small className="muted">{m.single ? "单" : ""}{m.parlay ? "串" : ""}</small>
                         </div></td>);
@@ -315,6 +332,7 @@ export default function Scanner() {
                 {sel.odds !== s.oddsAtPick && <em className="tag projected">JC odds changed from {s.oddsAtPick}</em>}
                 {!m.parlay && <em className="tag projected">no parlay</em>}{m.single && <em className="tag actual">single OK</em>}
               </div>
+              {blocked[i] && <span className="warn">{blocked[i]}</span>}
               <CrownEditor slip={s} status={statusOf(s.fixture.id)} onChange={(c) => setSlip(slip.map((x, k) => (k === i ? { ...x, crown: c } : x)))} />
               <button className="link" onClick={() => setSlip(slip.filter((_, k) => k !== i))}>✕</button>
             </div>);
@@ -345,7 +363,7 @@ export default function Scanner() {
             <h4>Guaranteed (no loss in any modelled outcome)</h4>
             {fresh.guaranteed.filter(keep).length === 0 && <p className="muted">None with the current quotes.</p>}
             {fresh.guaranteed.filter(keep).map((p, i) => <PlanCard key={p.id} p={p} rank={i + 1} open={open === p.id} onToggle={() => setOpen(open === p.id ? null : p.id)} />)}
-            <h4>Conditional / loss possible / stale</h4>
+            <h4>Conditional / loss possible</h4>
             {fresh.conditional.filter(keep).length === 0 && <p className="muted">None.</p>}
             {fresh.conditional.filter(keep).map((p, i) => <PlanCard key={p.id} p={p} rank={i + 1} open={open === p.id} onToggle={() => setOpen(open === p.id ? null : p.id)} />)}
             <ul className="assumptions">{fresh.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>

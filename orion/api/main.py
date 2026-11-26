@@ -8,7 +8,7 @@ import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -274,7 +274,7 @@ def dist_file(root: Path, path: str) -> Optional[Path]:
     paths, symlinks, NUL bytes). Only files under the build directory are ever served.
     """
     root = root.resolve()
-    if "\x00" in path:
+    if "\x00" in path or "\\" in path or PureWindowsPath(path).drive:
         raise HTTPException(status_code=404, detail="not found")
     try:
         target = (root / path).resolve()

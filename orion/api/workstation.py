@@ -9,7 +9,7 @@ Pipeline (every candidate passes the mandatory hedge gate BEFORE any stake is co
      kickoff order: Crown hedge i is placed only after legs 1..i-1 have won.
   3. rank all candidates by the exact continuous LP worst case, then re-solve the best ones
      exactly on the stake grids (engine.optimize) and sort by exact worst-case net profit.
-Plans that can lose, use stale quotes or have a staging timing conflict are listed separately
+Stale legs are excluded. Plans that can lose or rely on future hedge prices are listed separately
 from guaranteed-positive plans.
 """
 from __future__ import annotations
@@ -74,15 +74,15 @@ class WsLeg(BaseModel):
 
 
 class WsSettings(BaseModel):
-    jc_single_football: RebateIn = RebateIn(rate="0.13", eligibility="all", timing="upfront")
+    jc_single_football: RebateIn = RebateIn(rate="0.10", eligibility="all", timing="upfront")
     jc_parlay_football: RebateIn = RebateIn(rate="0.13", eligibility="all", timing="upfront")
-    jc_single_basketball: RebateIn = RebateIn(rate="0.13", eligibility="all", timing="upfront")
+    jc_single_basketball: RebateIn = RebateIn(rate="0.10", eligibility="all", timing="upfront")
     jc_parlay_basketball: RebateIn = RebateIn(rate="0.13", eligibility="all", timing="upfront")
     crown_single: RebateIn = RebateIn(rate="0.025", eligibility="all", timing="on_settlement")
     jc_rebates_confirmed: bool = False
     jc_stake: str = "1000"
-    jc_budget: str = "3000"
-    crown_budget: str = "5000"
+    jc_budget: str = "2000"
+    crown_budget: str = "6000"
     jc_increment: str = "2"
     crown_increment: str = "1"
     prefer_crown_ending_3: bool = True
@@ -174,8 +174,8 @@ def leg_check(leg: WsLeg, now: datetime, max_age_min: int) -> dict:
         out.update(status="invalid", reasons=[str(e)])
         return out
     if leg.jc_status != "ok":
-        out["stale"] = True
-        out["reasons"].append(f"JC odds feed is {leg.jc_status}")
+        out.update(status="stale", stale=True, reasons=[f"JC odds feed is {leg.jc_status}"])
+        return out
     c = leg.crown
     if c is None or c.market is None or not c.value.strip():
         out.update(status="needs_crown", reasons=out["reasons"] + ["enter the Crown hedge quote"])
@@ -200,18 +200,22 @@ def leg_check(leg: WsLeg, now: datetime, max_age_min: int) -> dict:
     except (WsError, ValueError) as e:
         out.update(status="invalid", reasons=[f"Crown odds: {e}"])
         return out
-    if c.entered_at:
+    if not c.entered_at:
+        reason = "Crown quote has no entry time"
+    else:
         try:
             t = datetime.fromisoformat(c.entered_at.replace("Z", "+00:00"))
-            if now - t > timedelta(minutes=max_age_min):
-                out["stale"] = True
-                out["reasons"].append(f"Crown quote older than {max_age_min} min - re-check the price")
-        except ValueError:
-            out["stale"] = True
-            out["reasons"].append("Crown quote time unreadable")
-    else:
-        out["stale"] = True
-        out["reasons"].append("Crown quote has no entry time")
+            if t.utcoffset() is None:
+                raise ValueError("missing timezone")
+            age = now - t
+            if age >= timedelta(minutes=max_age_min):
+                reason = f"Crown quote reached its {max_age_min} min limit - re-check the price"
+            else:
+                reason = ""
+        except (ValueError, TypeError):
+            reason = "Crown quote time unreadable"
+    if reason:
+        out.update(status="stale", stale=True, reasons=[reason])
     return out
 
 
@@ -299,6 +303,8 @@ def _render(plan_type, legs, chks, bets, labels, books, stakes, worst_cont, now,
                                 f"only after legs 1-{i} have won (price is PROJECTED)"),
                        "quote_time": c.entered_at, "quote_source": c.source})
     worst = rep.min_profit
+    if plan_type == "parlay" and any(stakes[b.name] > 0 for b in bets[2:]):
+        flags = [*flags, "后续皇冠补注按预估赔率测算，实际可得赔率尚未锁定"]
     guaranteed = worst > 0 and not flags
     return {
         "type": plan_type, "sport": legs[0].sport, "n_legs": len(legs),
@@ -351,8 +357,7 @@ def rank(req: RankRequest) -> dict:
                 continue
             books = books_for(st, l.sport, "single")
             bets, labels = build_single(l, c, st, stake, cap)
-            flags = ["stale quote"] if c["stale"] else []
-            candidates.append(("single", [l], [c], bets, labels, books, flags))
+            candidates.append(("single", [l], [c], bets, labels, books, []))
     truncated = False
     for sport in ("football", "basketball"):
         pool = sorted([(l, c) for l, c in ok if l.sport == sport and l.parlay], key=lambda x: (_kickoff(x[0]), x[0].num))
@@ -365,7 +370,7 @@ def rank(req: RankRequest) -> dict:
                 chks = [x[1] for x in combo]
                 books = books_for(st, sport, "parlay")
                 bets, labels = build_parlay(legs, chks, stake, cap)
-                flags = (["stale quote"] if any(c["stale"] for c in chks) else []) + _timing(legs)
+                flags = _timing(legs)
                 candidates.append(("parlay", legs, chks, bets, labels, books, flags))
 
     scored = []

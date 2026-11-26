@@ -109,6 +109,31 @@ class JcAdapter(unittest.TestCase):
         r = feed.get("basketball")
         self.assertEqual((r["status"], r["count"], r["fixtures"]), ("unavailable", 0, []))
 
+    def test_missing_or_malformed_collections_preserve_last_good_snapshot(self):
+        for value in ({}, {"matchInfoList": {}}, {"matchInfoList": None},
+                      {"matchInfoList": [{}]}, {"matchInfoList": [{"subMatchList": {}}]},
+                      {"matchInfoList": [{"subMatchList": None}]}):
+            with self.subTest(value=value):
+                replies = iter([recorded("football"), {"success": True, "value": value}])
+                clock = iter([1000, 1000 + JC.MIN_INTERVAL])
+                feed = JC.JcFeed(fetch=lambda _: next(replies), clock=lambda: next(clock))
+                good = feed.get("football")
+                failed = feed.get("football", refresh=True)
+                self.assertEqual(failed["status"], "stale")
+                self.assertEqual(failed["fixtures"], good["fixtures"])
+                self.assertEqual(failed["fetched_at"], good["fetched_at"])
+                self.assertIn("must be a list", failed["error"])
+
+    def test_explicit_empty_collections_replace_previous_schedule(self):
+        for days in ([], [{"subMatchList": []}]):
+            with self.subTest(days=days):
+                replies = iter([recorded("football"), {"success": True, "value": {"matchInfoList": days}}])
+                clock = iter([1000, 1000 + JC.MIN_INTERVAL])
+                feed = JC.JcFeed(fetch=lambda _: next(replies), clock=lambda: next(clock))
+                self.assertGreater(feed.get("football")["count"], 0)
+                empty = feed.get("football", refresh=True)
+                self.assertEqual((empty["status"], empty["fixtures"], empty["error"]), ("ok", [], None))
+
     def test_source_failure_payload_rejected(self):
         with self.assertRaises(ValueError):
             JC.parse("football", {"success": False, "errorCode": "500", "errorMessage": "x"})
@@ -163,9 +188,9 @@ class Planner(unittest.TestCase):
         r = rank(legs)
         plans = r["guaranteed"] + r["conditional"]
         self.assertEqual(r["candidates"], 10)  # C(4,2) + C(4,3)
-        worsts = [D(p["worst"]) for p in r["guaranteed"]]
+        worsts = [D(p["worst"]) for p in r["conditional"]]
         self.assertEqual(worsts, sorted(worsts, reverse=True))
-        self.assertTrue(all(w > 0 for w in worsts))
+        self.assertGreater(len(worsts), 0)
         for p in plans:
             self.assertEqual(p["worst"], min((o["net"] for o in p["outcomes"]), key=D))
             for o in p["outcomes"]:
@@ -174,7 +199,11 @@ class Planner(unittest.TestCase):
 
     def test_staged_hedges_only_after_earlier_legs_win(self):
         legs, _ = had_legs(2)
-        p = rank(legs)["guaranteed"][0]
+        result = rank(legs)
+        self.assertEqual(result["guaranteed"], [])
+        p = result["conditional"][0]
+        self.assertGreater(D(p["worst"]), 0)
+        self.assertTrue(any("预估赔率" in flag for flag in p["flags"]))
         self.assertEqual(p["hedges"][0]["when"], "placed now")
         self.assertIn("only after legs 1-1 have won", p["hedges"][1]["when"])
         first_loss = next(o for o in p["outcomes"] if o["outcome"] == "Leg 1 loses")
@@ -242,24 +271,28 @@ class Planner(unittest.TestCase):
         changed = rank(sl, max_legs=2, exact_top=20, jc_single_football={"rate": "0.03", "eligibility": "all", "timing": "upfront"})
         pick = lambda r, t: sorted([p for p in r["guaranteed"] + r["conditional"] if p["type"] == t], key=lambda p: p["id"])
         for a, b in zip(pick(base, "single"), pick(changed, "single")):
-            self.assertEqual(D(a["worst"]) - D(b["worst"]), D("100.00"))  # 1000 x (13% - 3%)
+            self.assertEqual(D(a["worst"]) - D(b["worst"]), D("70.00"))  # 1000 x (10% - 3%)
         for a, b in zip(pick(base, "parlay"), pick(changed, "parlay")):
             self.assertEqual(a["worst"], b["worst"])                     # parlay rate untouched
 
     def test_rebate_change_reorders_and_recalculates(self):
         legs, _ = had_legs(2)
-        a = rank(legs)["guaranteed"][0]
-        b = rank(legs, jc_parlay_football={"rate": "0.05", "eligibility": "all", "timing": "upfront"})["guaranteed"][0]
+        a = rank(legs)["conditional"][0]
+        b = rank(legs, jc_parlay_football={"rate": "0.05", "eligibility": "all", "timing": "upfront"})["conditional"][0]
         self.assertEqual(D(a["worst"]) - D(b["worst"]), D("80.00"))  # 1000 x (13% - 5%)
 
-    def test_stale_crown_quote_is_conditional(self):
-        legs, fs = had_legs(2)
-        old = legs[1].model_copy(update={"crown": legs[1].crown.model_copy(update={"entered_at": "2026-11-19T06:00:00+00:00"})})
-        r = rank([legs[0], old])
-        self.assertEqual(r["guaranteed"], [])
-        self.assertIn("stale quote", r["conditional"][0]["flags"])
-        stale_feed = [l.model_copy(update={"jc_status": "stale"}) for l in legs]
-        self.assertEqual(rank(stale_feed)["guaranteed"], [])
+    def test_expiry_boundary_and_source_failure_exclude_leg_before_pricing(self):
+        legs, _ = had_legs(2)
+        def quoted_at(t):
+            return legs[1].model_copy(update={"crown": legs[1].crown.model_copy(update={"entered_at": t})})
+        self.assertEqual(rank([legs[0], quoted_at("2026-11-19T07:20:00.001Z")])["candidates"], 1)
+        for bad in (quoted_at("2026-11-19T07:20:00Z"), quoted_at("invalid"), quoted_at(None),
+                    quoted_at("2026-11-19T07:20:00"), legs[1].model_copy(update={"jc_status": "stale"})):
+            with self.subTest(bad=bad), mock.patch.object(W, "optimize") as optimize:
+                result = rank([legs[0], bad])
+                self.assertEqual(result["legs"][1]["status"], "stale")
+                self.assertEqual((result["guaranteed"], result["conditional"], result["candidates"]), ([], [], 0))
+                optimize.assert_not_called()
 
     def test_kickoff_overlap_is_conditional(self):
         same_time = [f for f in FB if f["kickoff"] == "2026-11-20 08:30:00" and any(m["code"] == "HAD" for m in f["markets"])][:2]
@@ -325,6 +358,8 @@ class WorkstationApi(unittest.TestCase):
     def test_settings_persist_and_validate(self):
         st = self.c.get("/api/workstation/settings").json()
         self.assertEqual(st["jc_parlay_football"]["rate"], "0.13")
+        self.assertEqual(st["jc_single_football"]["rate"], "0.10")
+        self.assertEqual((st["jc_budget"], st["crown_budget"]), ("2000", "6000"))
         st["jc_parlay_basketball"]["rate"] = "0.11"
         st["crown_single"]["rate"] = "0.02"
         self.assertEqual(self.c.put("/api/workstation/settings", json=st).status_code, 200)
@@ -338,7 +373,8 @@ class WorkstationApi(unittest.TestCase):
         body = {"legs": [l.model_dump() for l in legs], "now": NOW}
         r = self.c.post("/api/workstation/rank", json=body)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json()["guaranteed"])
+        self.assertFalse(r.json()["guaranteed"])
+        self.assertTrue(r.json()["conditional"])
         r = self.c.post("/api/workstation/rank", json=dict(body, legs=body["legs"] * 2))
         self.assertEqual(r.status_code, 422)
 
