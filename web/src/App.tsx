@@ -7,6 +7,7 @@ import {
 import { fingerprint, isFresh } from "./stale";
 import { LatestGate, runLatest } from "./latest";
 import ScreenshotImport, { OcrAssignment } from "./ScreenshotImport";
+import Scanner from "./Scanner";
 import { withMarket, withSide } from "./odds";
 
 type PlanKey = "no_hedge" | "immediate" | "staged";
@@ -533,7 +534,7 @@ function Backups({ rowsCount }: { rowsCount: number }) {
 
 // ---------------------------------------------------------------- app
 export default function App() {
-  const [view, setView] = useState<"calc" | "ledger">("calc");
+  const [view, setView] = useState<"scanner" | "calc" | "ledger">("scanner");  // scanner is the landing view
   const [settings, setSettings] = useState<Settings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [legs, setLegs] = useState<Leg[]>([
@@ -611,12 +612,13 @@ export default function App() {
       <header>
         <h1>ORION <small>hedge calculator</small></h1>
         <nav>
-          <button className={view === "calc" ? "active" : ""} onClick={() => setView("calc")}>Calculator</button>
+          <button className={view === "scanner" ? "active" : ""} onClick={() => setView("scanner")}>Scanner & plans</button>
+          <button className={view === "calc" ? "active" : ""} onClick={() => setView("calc")}>2-leg calculator</button>
           <button className={view === "ledger" ? "active" : ""} onClick={() => setView("ledger")}>Ledger ({rows.length})</button>
         </nav>
       </header>
 
-      {view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
+      {view === "scanner" ? <Scanner /> : view === "ledger" ? <Ledger rows={rows} reload={reload} /> : (
         <main>
           <ScreenshotImport markets={{ q1: q1.market, q2: q2.market, u1: u1.market, sided: { q1: hasSide(q1), q2: hasSide(q2), u1: hasSide(u1) } }} onApply={applyOcr} />
           <section className="card">

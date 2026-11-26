@@ -228,6 +228,25 @@ def save_settings(data: dict) -> None:
     os.replace(tmp, p)  # atomic
 
 
+def load_named(name: str) -> dict | None:
+    """Load another settings document from the data folder (e.g. workstation.json)."""
+    p = data_dir() / f"{name}.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_named(name: str, data: dict) -> None:
+    p = data_dir() / f"{name}.json"
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f"{name}-", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
 # ------------------------------------------------------------------ backups
 
 def create_backup(reason: str = "manual") -> Path | None:

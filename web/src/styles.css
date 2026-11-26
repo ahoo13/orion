@@ -119,6 +119,29 @@ table.mini tr.sep td { border-top: 2px solid var(--line); }
 .hedge.ok { background: var(--act-bg); color: var(--act); }
 .hedge.bad { background: color-mix(in srgb, var(--neg) 12%, transparent); color: var(--neg); }
 .hedge ul { margin: 4px 0 0; padding-left: 16px; }
+.app { max-width: 1400px; }
+.tabs.compact button { flex: 0 1 auto; flex-direction: row; gap: 6px; align-items: center; }
+.fixtures td { white-space: nowrap; vertical-align: middle; }
+.fixtures tr.picked { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.odds-cells { display: flex; gap: 4px; align-items: center; flex-wrap: nowrap; }
+.odd { background: var(--bg); border: 1px solid var(--line); color: var(--ink); border-radius: 6px; padding: 3px 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.odd b { font-variant-numeric: tabular-nums; }
+.odd.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.line-tag { font-size: 11.5px; font-weight: 700; color: var(--muted); min-width: 34px; }
+.feed-stale, .feed-unavailable { color: var(--neg); }
+.slip-row { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(280px, 2fr) auto; gap: 10px; align-items: start; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.crown-editor { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.crown-editor select, .crown-editor input { width: auto; padding: 6px 8px; font-size: 13px; }
+.w-line { width: 78px !important; } .w-price { width: 74px !important; }
+.ws-settings { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+.plan-card { border: 1px solid var(--line); border-left: 4px solid var(--pos); border-radius: 10px; margin: 8px 0; }
+.plan-card.conditional { border-left-color: var(--neg); }
+.plan-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; width: 100%; background: none; border: 0; color: var(--ink); text-align: left; padding: 10px 12px; cursor: pointer; font: inherit; }
+.plan-head .rank { font-weight: 800; color: var(--accent); }
+.plan-head .ptype { font-size: 12.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.plan-head .plegs { flex: 1 1 260px; }
+.plan-detail { padding: 0 12px 12px; }
+@media (max-width: 700px) { .slip-row { grid-template-columns: 1fr; } }
 footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 20px; }
 @media (max-width: 600px) {
   .app { padding: 0 12px 30px; }

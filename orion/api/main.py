@@ -8,7 +8,7 @@ import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from orion import __version__
 
-from . import ledger, service, storage
+from . import ledger, service, storage, workstation
 from .schemas import HedgeCheckRequest, LedgerIn, PlanRequest, RestageRequest, SettingsIn, SettleRequest
 
 STARTUP_WARNINGS: list[str] = []
@@ -133,6 +133,54 @@ def plan(req: PlanRequest):
     return service.plan_all(req)
 
 
+# ---------------------------------------------------------------- JC scanner + hedge workstation
+@app.get("/api/jc/{sport}")
+def jc_fixtures(sport: str, refresh: bool = False):
+    """Live JC fixtures/odds from the public sporttery.cn API (cached, never fabricated)."""
+    from orion.sources.jc import FEED
+    if sport not in ("football", "basketball"):
+        raise HTTPException(status_code=404, detail="sport must be football or basketball")
+    return FEED.get(sport, refresh=refresh)
+
+
+@app.get("/api/workstation/settings")
+def ws_get_settings():
+    saved = storage.load_named("workstation")
+    if saved is not None:
+        try:
+            return workstation.WsSettings(**saved).model_dump()
+        except Exception:  # noqa: BLE001 - corrupt/old file -> defaults
+            pass
+    return workstation.WsSettings().model_dump()
+
+
+@app.put("/api/workstation/settings")
+def ws_put_settings(st: workstation.WsSettings):
+    try:
+        workstation.books_for(st, "football", "single")
+        workstation.books_for(st, "basketball", "parlay")
+        workstation.rank(workstation.RankRequest(legs=[], settings=st))
+    except workstation.WsError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    storage.save_named("workstation", st.model_dump())
+    return st.model_dump()
+
+
+@app.post("/api/workstation/check-leg")
+def ws_check_leg(leg: workstation.WsLeg, max_age_min: int = 10):
+    from datetime import datetime, timezone
+    c = workstation.leg_check(leg, datetime.now(timezone.utc), max_age_min)
+    return {k: (str(v) if k in ("jc_odds", "crown_odds") and v is not None else v) for k, v in c.items()}
+
+
+@app.post("/api/workstation/rank")
+def ws_rank(req: workstation.RankRequest):
+    try:
+        return workstation.rank(req)
+    except workstation.WsError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
 @app.post("/api/hedge/check")
 def hedge_check(req: HedgeCheckRequest):
     """Live validation for the UI: exact winning outcome sets of a JC leg and a Crown quote."""
@@ -226,7 +274,7 @@ def dist_file(root: Path, path: str) -> Optional[Path]:
     paths, symlinks, NUL bytes). Only files under the build directory are ever served.
     """
     root = root.resolve()
-    if "\x00" in path:
+    if "\x00" in path or "\\" in path or PureWindowsPath(path).drive:
         raise HTTPException(status_code=404, detail="not found")
     try:
         target = (root / path).resolve()
