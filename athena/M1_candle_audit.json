@@ -1,0 +1,29 @@
+{
+  "method": "Read 10001 lines including header; validate OHLCV, timestamp alignment, adjacent spacing, duplicate adjacent timestamps. Third-party Wickra example data claims Binance spot; no exchange checksum. No raw rows retained.",
+  "results": [
+    {
+      "repo": "wickra-lib/wickra",
+      "path": "examples/data/btcusdt-5m.csv",
+      "sha": "137253658ed3a1f8f8b1e289023a8ee1ab8833a5",
+      "rows": 10000,
+      "header": "timestamp,open,high,low,close,volume",
+      "first": "2026-04-18T02:20:00.000Z",
+      "last": "2026-05-22T19:35:00.000Z",
+      "invalid": 0,
+      "gaps": 0,
+      "dup": 0
+    },
+    {
+      "repo": "wickra-lib/wickra",
+      "path": "examples/data/btcusdt-15m.csv",
+      "sha": "cf1ff5bc886fe2c3ebb8af7085a7f323359a3954",
+      "rows": 10000,
+      "header": "timestamp,open,high,low,close,volume",
+      "first": "2026-02-07T15:30:00.000Z",
+      "last": "2026-05-22T19:15:00.000Z",
+      "invalid": 0,
+      "gaps": 0,
+      "dup": 0
+    }
+  ]
+}
