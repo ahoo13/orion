@@ -1,0 +1,14 @@
+{
+  "matched": 3332,
+  "priceMismatch": 0,
+  "volumeMismatch": 0,
+  "maxPriceDiff": 0,
+  "maxVolumeDiff": 2.2737367544323206e-13,
+  "priceTolerance": 0.000001,
+  "volumeTolerance": 0.000011,
+  "method": "UTC-aligned complete groups of 3 5m bars vs 15m source; same repository not independent primary verification",
+  "sourceBlobs": [
+    "137253658ed3a1f8f8b1e289023a8ee1ab8833a5",
+    "cf1ff5bc886fe2c3ebb8af7085a7f323359a3954"
+  ]
+}
