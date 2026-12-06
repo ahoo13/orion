@@ -1,0 +1,65 @@
+{
+  "orderflow": {
+    "source": "https://github.com/1771161894/digital-asset-hoi-dataset/blob/main/raw_data/12h/BTCUSDT_12h_2020-08_2025-11.csv",
+    "sha": "20a7948ea9b8aacade6df908848f4f0a07c14ee0",
+    "rows": 3896,
+    "invalid": 0,
+    "gaps": 0,
+    "first": "2020-08-01T00:00:00.000Z",
+    "last": "2025-11-30T12:00:00.000Z",
+    "buyQuote": 2470128694932.427,
+    "sellQuote": 2537619978385.5854,
+    "buyShare": 0.4932613148286813,
+    "positiveBars": 1296,
+    "net": -67491283453.15869,
+    "method": "sum taker buy quote; sell=total quote-buy; net=2*buy-total; no raw trade or L2 snapshot; exact venue/product not confirmed in README; third party research only"
+  },
+  "macro": {
+    "source": "https://github.com/TGRADEA/gradea-fred-archive",
+    "series": [
+      {
+        "path": "DGS10.csv",
+        "sha": "dff91d8c6c91742ddeb088f7fb3c62689114596b",
+        "rows": 16129,
+        "first": [
+          "1962-01-02",
+          "4.06"
+        ],
+        "last": [
+          "2026-07-30",
+          "4.68"
+        ],
+        "invalid": 0
+      },
+      {
+        "path": "DGS2.csv",
+        "sha": "f9e32e2c1ae9d23ffca5d6094c4198433bdd81fd",
+        "rows": 12537,
+        "first": [
+          "1976-06-01",
+          "7.26"
+        ],
+        "last": [
+          "2026-07-30",
+          "4.23"
+        ],
+        "invalid": 0
+      }
+    ],
+    "matched": 12537,
+    "lastPair": [
+      "2026-07-30",
+      4.68,
+      4.23,
+      0.4499999999999993
+    ],
+    "invertedDays": 2049,
+    "officialCrosscheck": "https://fred.stlouisfed.org/series/DGS10",
+    "officialLatest": {
+      "date": "2026-12-03",
+      "value": 5.08
+    },
+    "limitations": "historical mirror not point-in-time vintage; official latest observation separately retrieved; do not infer contemporaneous prediction or use future release times"
+  },
+  "execution": "Hosted chat tool computed actual records; independent cloud runtime and live endpoints not verified; no paid jobs started; raw source rows not committed."
+}
