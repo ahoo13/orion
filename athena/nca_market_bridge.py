@@ -21,6 +21,8 @@ MAX_BYTES = 1_048_576
 
 def window(day):
     d = date.fromisoformat(day)
+    if d.isoformat() != day:
+        raise ValueError('use YYYY-MM-DD')
     return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()) * 1000
 
 def download(url, timeout):
@@ -133,6 +135,7 @@ class Bridge:
             check='unavailable'
         if check=='mismatch':
             status='conflict'
+            self.failover_days.add(day)
         elif primary is not None and (not should_compare or check=='match'):
             bars,status,source=primary,'historical_primary','binance_rest'
             self.failover_days.discard(day)
