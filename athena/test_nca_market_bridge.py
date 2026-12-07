@@ -75,6 +75,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual((x['status'],x['bars']),('conflict',[]))
         self.assertFalse(x['historical_research_usable'])
 
+    def test_conflict_is_not_cleared_by_unchecked_primary(self):
+        self.read()
+        self.backup=rows(buy='23')
+        self.assertEqual(self.read(True)['status'],'conflict')
+        self.errors['archive']=TimeoutError()
+        x=self.read()
+        self.assertEqual(x['status'],'cached')
+        self.assertFalse(x['historical_research_usable'])
+
     def test_checksum_and_all_missing(self):
         self.hash_bad=True
         self.errors['rest']=TimeoutError()
