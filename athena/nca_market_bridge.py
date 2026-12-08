@@ -69,6 +69,8 @@ class Bridge:
                        for name in ('binance_rest', 'binance_archive')}
         self.cache = {}
         self.failover_days = set()
+        # A disagreement is stronger than an outage; it is not an evictable cache entry.
+        self.conflict_days = set()
 
     def _source(self, name, day, start):
         if name == 'binance_rest':
@@ -122,7 +124,7 @@ class Bridge:
             raise ValueError('only completed UTC days are supported')
         primary, pa=self._get('binance_rest',day,start)
         recovery=(day in self.failover_days)
-        should_compare=crosscheck or recovery
+        should_compare=crosscheck or recovery or day in self.conflict_days
         backup, ba=self._get('binance_archive',day,start) if primary is None or should_compare else (None,'not_checked')
         check='not_checked'
         source=None
@@ -134,8 +136,11 @@ class Bridge:
         elif should_compare:
             check='unavailable'
         if check=='mismatch':
+            self.conflict_days.add(day)
+        elif check=='match':
+            self.conflict_days.discard(day)
+        if day in self.conflict_days:
             status='conflict'
-            self.failover_days.add(day)
         elif primary is not None and (not should_compare or check=='match'):
             bars,status,source=primary,'historical_primary','binance_rest'
             self.failover_days.discard(day)
