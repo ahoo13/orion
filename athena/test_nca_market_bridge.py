@@ -81,8 +81,34 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.read(True)['status'],'conflict')
         self.errors['archive']=TimeoutError()
         x=self.read()
-        self.assertEqual(x['status'],'cached')
+        self.assertEqual((x['status'],x['bars']),('conflict',[]))
         self.assertFalse(x['historical_research_usable'])
+
+    def test_conflict_survives_primary_loss_then_requires_exact_match(self):
+        self.backup=rows(buy='23')
+        self.assertEqual(self.read(True)['status'],'conflict')
+        self.errors['rest']=TimeoutError()
+        x=self.read()
+        self.assertEqual((x['status'],x['bars'],x['historical_research_usable']),('conflict',[],False))
+        del self.errors['rest']
+        self.assertEqual(self.read()['status'],'conflict')
+        self.backup=rows()
+        x=self.read()
+        self.assertEqual((x['status'],x['crosscheck'],len(x['bars'])),('historical_primary','match',288))
+
+    def test_conflict_survives_cache_capacity_pressure(self):
+        self.bridge.cache_days=1
+        self.read()
+        self.backup=rows(buy='23')
+        self.assertEqual(self.read(True)['status'],'conflict')
+        other='2026-04-19'
+        self.primary=rows(window(other))
+        self.assertEqual(self.bridge.read_day(other)['status'],'historical_primary')
+        self.assertNotIn(DAY,self.bridge.cache)
+        self.primary=rows()
+        self.errors['archive']=TimeoutError()
+        x=self.read()
+        self.assertEqual((x['status'],x['source'],x['bars']),('conflict',None,[]))
 
     def test_checksum_and_all_missing(self):
         self.hash_bad=True
